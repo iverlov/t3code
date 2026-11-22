@@ -58,6 +58,7 @@ import {
 } from "@t3tools/provider-core/server/failure";
 import * as RunFinalizationService from "./RunFinalizationService.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
+import * as ResponseReviewReceipt from "./ResponseReviewReceipt.ts";
 import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
 import { userFacingDatabaseErrorMessage } from "./UserFacingErrors.ts";
 
@@ -1805,11 +1806,40 @@ export const layer: Layer.Layer<
             })
             .pipe(
               Effect.catchTags({
-                ProviderReviewPublicationSuperseded: () =>
-                  Effect.sync(() => {
-                    reviewPublicationSuperseded = true;
-                    return [];
-                  }),
+                ProviderReviewPublicationSuperseded: Effect.fn(
+                  "RunExecutionService.recordWithheldResponse",
+                )(function* () {
+                  reviewPublicationSuperseded = true;
+                  const messageId =
+                    deliveredEvent.type === "message.updated"
+                      ? deliveredEvent.message.id
+                      : deliveredEvent.type === "turn_item.updated" &&
+                          deliveredEvent.turnItem.type === "assistant_message"
+                        ? deliveredEvent.turnItem.messageId
+                        : undefined;
+                  if (messageId === undefined) return [];
+                  return yield* providerEventIngestor.ingestNormalized({
+                    providerSessionId: input.providerSessionId,
+                    providerInstanceId: input.run.providerInstanceId,
+                    threadId: input.run.threadId,
+                    runId: input.run.id,
+                    nodeId: input.rootNode.id,
+                    event: {
+                      type: "turn_item.updated",
+                      driver: input.providerThread.driver,
+                      turnItem: ResponseReviewReceipt.withheld({
+                        driver: input.providerThread.driver,
+                        threadId: input.run.threadId,
+                        runId: input.run.id,
+                        nodeId: input.rootNode.id,
+                        providerThreadId: input.providerThread.id,
+                        providerTurnId: (yield* Ref.get(eventRouting)).rootProviderTurnId,
+                        messageIds: [messageId],
+                        at: yield* DateTime.now,
+                      }),
+                    },
+                  });
+                }),
               }),
             );
           if (isRootProviderThreadUpdate && rootTerminalAlreadySeen && storedEvents.length === 0) {

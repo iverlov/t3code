@@ -3139,14 +3139,33 @@ export const layerWithOptions = (
                                 message.responseReview.originalTextHash !==
                                   message.responseReview.publishedTextHash,
                             );
+                            const withheldMessages = [
+                              ...new Set(
+                                projection.turnItems.flatMap((item) =>
+                                  item.type === "error" ? (item.responseReviewWithheld ?? []) : [],
+                                ),
+                              ),
+                            ];
+                            const receiptedRuns = new Set(
+                              projection.turnItems
+                                .filter(
+                                  (item) =>
+                                    item.type === "error" &&
+                                    item.responseReviewWithheld !== undefined,
+                                )
+                                .map((item) => item.runId),
+                            );
                             const withheldTurns = projection.turnItems
                               .filter(
                                 (item) =>
                                   item.type === "error" &&
-                                  item.failure.code === "response_review_blocked",
+                                  item.failure.code === "response_review_blocked" &&
+                                  !receiptedRuns.has(item.runId),
                               )
                               .map((item) => item.runId);
-                            return messages.length === 0 && withheldTurns.length === 0
+                            return messages.length === 0 &&
+                              withheldTurns.length === 0 &&
+                              withheldMessages.length === 0
                               ? ""
                               : JSON.stringify({
                                   note: "These are the assistant replies published to the user after review. Use these when they differ from earlier native drafts; the user's original messages are unchanged.",
@@ -3155,6 +3174,7 @@ export const layerWithOptions = (
                                     text: message.text,
                                   })),
                                   withheldTurns,
+                                  withheldMessages,
                                 });
                           }),
                           Effect.mapError(

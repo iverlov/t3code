@@ -1147,7 +1147,18 @@ it.effect("ProviderSessionManagerV2 opens independent sessions concurrently", ()
   }),
 );
 
-it.effect.each(["approved", "failure", "missing", "steered", "superseded", "progress"] as const)(
+it.effect.each([
+  "approved",
+  "failure",
+  "missing",
+  "steered",
+  "superseded",
+  "progress",
+  "background",
+  "background-snapshot",
+  "background-failure",
+  "background-superseded",
+] as const)(
   "ProviderSessionManagerV2 holds both assistant representations without blocking another thread (%s)",
   (outcome) =>
     Effect.gen(function* () {
@@ -1158,6 +1169,7 @@ it.effect.each(["approved", "failure", "missing", "steered", "superseded", "prog
         ReadonlyArray<ProviderAdapter.ProviderAdapterV2TurnInput>
       >([]);
       const seen = yield* Ref.make<ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event>>([]);
+      const late = outcome.startsWith("background");
       yield* Effect.gen(function* () {
         const eventSink = yield* EventSink.EventSinkV2;
         const ids = yield* IdAllocator.IdAllocatorV2;
@@ -1198,6 +1210,7 @@ it.effect.each(["approved", "failure", "missing", "steered", "superseded", "prog
         const unrelatedReached = yield* Deferred.make<void>();
         const terminalReached = yield* Deferred.make<void>();
         const progressPublished = yield* Deferred.make<void>();
+        const backgroundEnded = yield* Deferred.make<void>();
         yield* events.events.pipe(
           Stream.runForEach((event) =>
             Ref.update(seen, (items) => [...items, event]).pipe(
@@ -1206,9 +1219,13 @@ it.effect.each(["approved", "failure", "missing", "steered", "superseded", "prog
                   ? Deferred.succeed(progressPublished, undefined)
                   : event.type === "steer.updated"
                     ? Deferred.succeed(unrelatedReached, undefined)
-                    : event.type === "turn.terminal"
-                      ? Deferred.succeed(terminalReached, undefined)
-                      : Effect.void,
+                    : (event.type === "background_work.updated" && !event.pending) ||
+                        (event.type === "provider_thread.updated" &&
+                          event.pendingBackgroundWork === false)
+                      ? Deferred.succeed(backgroundEnded, undefined)
+                      : event.type === "turn.terminal"
+                        ? Deferred.succeed(terminalReached, undefined)
+                        : Effect.void,
               ),
             ),
           ),
@@ -1244,6 +1261,24 @@ it.effect.each(["approved", "failure", "missing", "steered", "superseded", "prog
           failure: null,
           threadDisposition: "reusable",
         } as const;
+        const background = (pending: boolean): ProviderAdapter.ProviderAdapterV2Event =>
+          outcome === "background-snapshot"
+            ? {
+                type: "provider_thread.updated",
+                driver: CODEX_DRIVER,
+                providerThread,
+                pendingBackgroundWork: pending,
+              }
+            : {
+                type: "background_work.updated" as const,
+                driver: CODEX_DRIVER,
+                providerTurnId,
+                pending,
+              };
+        if (late) {
+          yield* Queue.offerAll(queue, [background(true), terminal]);
+          yield* Deferred.await(terminalReached);
+        }
         yield* Queue.offerAll(queue, [
           {
             type: "message.updated",
@@ -1287,7 +1322,8 @@ it.effect.each(["approved", "failure", "missing", "steered", "superseded", "prog
               streaming: false,
             },
           },
-          ...(outcome === "progress" ? [] : [terminal]),
+          ...(outcome === "progress" || late ? [] : [terminal]),
+          ...(late ? [background(false)] : []),
           {
             type: "steer.updated",
             driver: CODEX_DRIVER,
@@ -1300,8 +1336,9 @@ it.effect.each(["approved", "failure", "missing", "steered", "superseded", "prog
         yield* Deferred.await(unrelatedReached);
         assert.deepEqual(
           (yield* Ref.get(seen)).map((event) => event.type),
-          ["steer.updated"],
+          late ? [background(true).type, "turn.terminal", "steer.updated"] : ["steer.updated"],
         );
+        assert.isFalse(yield* Deferred.isDone(backgroundEnded));
         if (outcome === "progress") assert.isTrue(yield* Deferred.isDone(reviewStarted));
         yield* Deferred.await(reviewStarted);
         if (outcome === "steered") {
@@ -1326,8 +1363,44 @@ it.effect.each(["approved", "failure", "missing", "steered", "superseded", "prog
           yield* Queue.offer(queue, terminal);
         }
         yield* Deferred.await(terminalReached);
+        if (late) yield* Deferred.await(backgroundEnded);
         const published = yield* Ref.get(seen);
-        if (outcome === "approved" || outcome === "progress") {
+        if (outcome === "background-failure" || outcome === "background-superseded") {
+          assert.deepEqual(
+            published.map((event) => event.type),
+            [
+              background(true).type,
+              "turn.terminal",
+              "steer.updated",
+              "turn_item.updated",
+              background(false).type,
+            ],
+          );
+          const receipt = published[3];
+          assert.deepEqual(
+            receipt?.type === "turn_item.updated" &&
+              receipt.turnItem.type === "error" &&
+              receipt.turnItem.responseReviewWithheld,
+            [messageId],
+          );
+        } else if (late) {
+          assert.deepEqual(
+            published.map((event) => event.type),
+            [
+              background(true).type,
+              "turn.terminal",
+              "steer.updated",
+              "message.updated",
+              "turn_item.updated",
+              background(false).type,
+            ],
+          );
+          const text = published.find((event) => event.type === "message.updated");
+          assert.equal(
+            text?.type === "message.updated" && text.message.text,
+            "approved correction",
+          );
+        } else if (outcome === "approved" || outcome === "progress") {
           assert.deepEqual(
             published.map((event) => event.type),
             ["steer.updated", "message.updated", "turn_item.updated", "turn.terminal"],
@@ -1380,14 +1453,54 @@ it.effect.each(["approved", "failure", "missing", "steered", "superseded", "prog
             assert.notInclude(history?.text, "unreviewed draft");
           }
         } else {
+          const withheld = published.find((event) => event.type === "turn_item.updated");
+          assert.isTrue(
+            withheld?.type === "turn_item.updated" && withheld.turnItem.type === "error",
+          );
+          if (withheld?.type === "turn_item.updated" && withheld.turnItem.type === "error") {
+            assert.deepEqual(withheld.turnItem.responseReviewWithheld, [messageId]);
+          }
           assert.deepEqual(
             published.map((event) => event.type),
-            ["steer.updated", "turn.terminal"],
+            ["steer.updated", "turn_item.updated", "turn.terminal"],
           );
           assert.equal(
-            published[1]?.type === "turn.terminal" && published[1].status,
+            published[2]?.type === "turn.terminal" && published[2].status,
             outcome === "steered" || outcome === "superseded" ? "cancelled" : "failed",
           );
+          if (outcome === "superseded" && withheld?.type === "turn_item.updated") {
+            yield* eventSink.write({
+              events: [
+                {
+                  id: yield* ids.allocate.event({ threadId }),
+                  type: "turn-item.updated",
+                  threadId,
+                  runId,
+                  occurredAt: now,
+                  payload: withheld.turnItem,
+                },
+              ],
+            });
+            yield* manager.close(providerSessionId);
+            const resumed = yield* manager.open({
+              threadId,
+              providerSessionId,
+              modelSelection,
+              runtimePolicy,
+            });
+            yield* resumed.startTurn({
+              ...(yield* Ref.get(nativeInputs))[0]!,
+              runId: ids.derive.run({ threadId, ordinal: 2 }),
+              runOrdinal: 2,
+              providerTurnOrdinal: 2,
+            });
+            const history = (yield* Ref.get(nativeInputs))
+              .at(-1)
+              ?.appContext?.find((entry) => entry.key === "conversation-review:published-history");
+            assert.deepEqual(JSON.parse(history!.text).withheldMessages, [messageId]);
+            assert.deepEqual(JSON.parse(history!.text).withheldTurns, []);
+            assert.notInclude(history!.text, "unreviewed draft");
+          }
         }
       }).pipe(
         Effect.provide(
@@ -1400,9 +1513,9 @@ it.effect.each(["approved", "failure", "missing", "steered", "superseded", "prog
             ) {
               yield* Deferred.succeed(reviewStarted, undefined);
               yield* Deferred.await(releaseReview);
-              if (outcome === "superseded")
+              if (outcome === "superseded" || outcome === "background-superseded")
                 return yield* new AssistantResponseGate.AssistantResponseReviewSuperseded();
-              if (outcome === "failure")
+              if (outcome === "failure" || outcome === "background-failure")
                 return yield* new AssistantResponseGate.AssistantResponseReviewError();
               return outcome === "missing"
                 ? []

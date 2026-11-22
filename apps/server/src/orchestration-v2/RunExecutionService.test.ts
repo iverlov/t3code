@@ -63,6 +63,7 @@ import * as RunExecutionService from "./RunExecutionService.ts";
 import * as RunFinalizationService from "./RunFinalizationService.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
+import * as AssistantResponseGate from "./AssistantResponseGate.ts";
 
 const mockEventSink = (implementation: Partial<EventSink.EventSinkV2["Service"]>) =>
   Layer.mock(EventSink.EventSinkV2)({
@@ -3522,6 +3523,7 @@ it.effect.each(["superseded", "write-error"] as const)(
   (outcome) =>
     Effect.gen(function* () {
       const now = yield* DateTime.now;
+      const withheld = yield* Ref.make<ReadonlyArray<MessageId>>([]);
       const { observed } = yield* captureRootRunTermination({
         key: "response-publication-" + outcome,
         shouldFinalizeRun: () => Effect.succeed(true),
@@ -3548,6 +3550,9 @@ it.effect.each(["superseded", "write-error"] as const)(
             rootTerminalEvent(ids, "completed"),
           ),
         ingestNormalized: Effect.fn("fixture.ingestReviewed")(function* (input) {
+          if (input.event.type === "turn_item.updated" && input.event.turnItem.type === "error") {
+            yield* Ref.set(withheld, input.event.turnItem.responseReviewWithheld ?? []);
+          }
           if (input.event.type === "message.updated") {
             if (outcome === "superseded")
               return yield* new ProviderEventIngestor.ProviderReviewPublicationSuperseded({
@@ -3565,6 +3570,10 @@ it.effect.each(["superseded", "write-error"] as const)(
         outcome === "superseded" ? "run:cancelled" : "run:failed",
         "pull-requests-refreshed",
       ]);
+      assert.deepEqual(
+        yield* Ref.get(withheld),
+        outcome === "superseded" ? [MessageId.make("reviewed-publication")] : [],
+      );
     }),
 );
 
@@ -4639,6 +4648,111 @@ function rootTerminalEvent(
     : { ...common, status, failure: null };
 }
 
+it.effect("drains a reviewed late answer before ending background ingestion", () =>
+  Effect.gen(function* () {
+    const reviewing = yield* Deferred.make<void>();
+    const release = yield* Deferred.make<void>();
+    const finalized = yield* Deferred.make<void>();
+    const received = yield* Ref.make<ReadonlyArray<string>>([]);
+    const scenario = yield* runBackgroundItemScenario(
+      "reviewed-late-answer",
+      (ids) => {
+        const now = DateTime.makeUnsafe(0);
+        const messageId = MessageId.make("reviewed-late-message");
+        return [
+          {
+            type: "background_work.updated",
+            driver,
+            providerTurnId: ids.rootProviderTurnId,
+            pending: true,
+          },
+          rootTerminalEvent(ids, "completed"),
+          {
+            type: "message.updated",
+            driver,
+            message: {
+              id: messageId,
+              threadId: ids.threadId,
+              runId: ids.runId,
+              nodeId: ids.rootNodeId,
+              role: "assistant",
+              text: "late draft",
+              streaming: false,
+              attachments: [],
+              createdBy: "agent",
+              creationSource: "provider",
+              createdAt: now,
+              updatedAt: now,
+            },
+          },
+          {
+            type: "turn_item.updated",
+            driver,
+            turnItem: {
+              id: ids.itemId,
+              threadId: ids.threadId,
+              runId: ids.runId,
+              nodeId: ids.rootNodeId,
+              providerThreadId: ids.providerThreadId,
+              providerTurnId: ids.rootProviderTurnId,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal: 1,
+              status: "completed",
+              title: "Assistant",
+              startedAt: now,
+              completedAt: now,
+              updatedAt: now,
+              type: "assistant_message",
+              messageId,
+              text: "late draft",
+              streaming: false,
+            },
+          },
+          {
+            type: "background_work.updated",
+            driver,
+            providerTurnId: ids.rootProviderTurnId,
+            pending: false,
+          },
+        ];
+      },
+      {
+        keepEventStreamOpen: true,
+        review: (input) =>
+          Deferred.succeed(reviewing, undefined).pipe(
+            Effect.andThen(Deferred.await(release)),
+            Effect.as(
+              input.messages.map((message) => ({ id: message.id, text: "late approved answer" })),
+            ),
+          ),
+        onFinalized: () => Deferred.succeed(finalized, undefined).pipe(Effect.asVoid),
+        onIngest: (event) =>
+          Ref.update(received, (events) => [
+            ...events,
+            event.type === "message.updated"
+              ? event.message.text
+              : event.type === "turn_item.updated" && event.turnItem.type === "assistant_message"
+                ? event.turnItem.text
+                : event.type,
+          ]),
+      },
+    ).pipe(Effect.forkScoped);
+    yield* Deferred.await(reviewing).pipe(Effect.raceFirst(Fiber.join(scenario)));
+    yield* Deferred.await(finalized);
+    assert.notInclude(yield* Ref.get(received), "late approved answer");
+    yield* Deferred.succeed(release, undefined);
+    assert.deepEqual(yield* Fiber.join(scenario), ["root-finalized", "turn_item:completed"]);
+    const published = yield* Ref.get(received);
+    assert.deepEqual(published.slice(-3), [
+      "late approved answer",
+      "late approved answer",
+      "background_work.updated",
+    ]);
+    assert.notInclude(published, "late draft");
+  }),
+);
+
 function runBackgroundItemScenario(
   key: string,
   makeEvents: (
@@ -4670,6 +4784,7 @@ function runBackgroundItemScenario(
     readonly onFinalized?: (
       events: ReadonlyArray<OrchestrationV2DomainEvent>,
     ) => Effect.Effect<void>;
+    readonly review?: AssistantResponseGate.Review;
   },
 ) {
   return Effect.gen(function* () {
@@ -4761,38 +4876,60 @@ function runBackgroundItemScenario(
 
     yield* Effect.gen(function* () {
       const runExecution = yield* RunExecutionService.RunExecutionServiceV2;
+      const started = yield* Deferred.make<void>();
+      const nativeSession = {
+        driver,
+        events: Stream.empty,
+        ...(options?.hasPendingBackgroundWorkForThread === undefined
+          ? {}
+          : { hasPendingBackgroundWorkForThread: options.hasPendingBackgroundWorkForThread }),
+        subscribeEvents: Effect.gen(function* () {
+          yield* options?.onSubscribe ?? Effect.void;
+          const source = makeEvents(ids);
+          const events = (Stream.isStream(source) ? source : Stream.fromIterable(source)).pipe(
+            Stream.concat(
+              Stream.fromEffect(
+                Effect.andThen(
+                  options?.onEventsConsumed ?? Effect.void,
+                  options?.afterEvents?.(previewActivity) ?? Effect.void,
+                ),
+              ).pipe(Stream.drain),
+            ),
+          );
+          return {
+            events:
+              options?.keepEventStreamOpen === true
+                ? events.pipe(Stream.concat(Stream.never))
+                : events,
+            close: Deferred.succeed(ingestionDone, undefined),
+          };
+        }),
+        startTurn: () => Deferred.succeed(started, undefined).pipe(Effect.asVoid),
+      } as unknown as ProviderAdapter.ProviderAdapterV2SessionRuntime;
+      let session = nativeSession;
+      if (options?.review !== undefined) {
+        const subscription = yield* nativeSession.subscribeEvents!;
+        const wrapped = yield* AssistantResponseGate.wrap(
+          {
+            ...nativeSession,
+            events: Stream.fromEffect(Deferred.await(started)).pipe(
+              Stream.drain,
+              Stream.concat(subscription.events),
+            ),
+          },
+          options.review,
+          () => Effect.succeed(""),
+        );
+        session = {
+          ...wrapped,
+          subscribeEvents: Effect.succeed({ events: wrapped.events, close: subscription.close }),
+        };
+      }
       yield* runExecution.startRootRun({
         commandId: CommandId.make(`command:${key}`),
         appThread: rootAppThread(ids.threadId),
         providerSessionId: ProviderSessionId.make(`session:${key}`),
-        session: {
-          events: Stream.empty,
-          ...(options?.hasPendingBackgroundWorkForThread === undefined
-            ? {}
-            : { hasPendingBackgroundWorkForThread: options.hasPendingBackgroundWorkForThread }),
-          subscribeEvents: Effect.gen(function* () {
-            yield* options?.onSubscribe ?? Effect.void;
-            const source = makeEvents(ids);
-            const events = (Stream.isStream(source) ? source : Stream.fromIterable(source)).pipe(
-              Stream.concat(
-                Stream.fromEffect(
-                  Effect.andThen(
-                    options?.onEventsConsumed ?? Effect.void,
-                    options?.afterEvents?.(previewActivity) ?? Effect.void,
-                  ),
-                ).pipe(Stream.drain),
-              ),
-            );
-            return {
-              events:
-                options?.keepEventStreamOpen === true
-                  ? events.pipe(Stream.concat(Stream.never))
-                  : events,
-              close: Deferred.succeed(ingestionDone, undefined),
-            };
-          }),
-          startTurn: () => Effect.void,
-        } as unknown as ProviderAdapter.ProviderAdapterV2SessionRuntime,
+        session,
         run: {
           id: ids.runId,
           threadId: ids.threadId,
@@ -4838,10 +4975,8 @@ function runBackgroundItemScenario(
           },
         },
       });
+      yield* Deferred.await(ingestionDone);
     }).pipe(Effect.provide(layerTest));
-
-    // No timeout: tests advance the TestClock, which would fire it early.
-    yield* Deferred.await(ingestionDone);
 
     return yield* Ref.get(observed);
   });

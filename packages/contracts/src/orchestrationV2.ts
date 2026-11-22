@@ -1899,6 +1899,7 @@ export const OrchestrationV2TurnItem = Schema.Union([
     type: Schema.Literal("error"),
     failure: OrchestrationV2ProviderFailure,
     retry: Schema.optional(OrchestrationV2ProviderRetry),
+    responseReviewWithheld: Schema.optional(Schema.Array(MessageId)),
   }),
   Schema.Struct({
     ...OrchestrationV2TurnItemBaseFields,
@@ -2784,6 +2785,7 @@ export const OrchestrationV2TurnItemJson = Schema.Union([
     type: Schema.Literal("error"),
     failure: OrchestrationV2ProviderFailure,
     retry: Schema.optional(OrchestrationV2ProviderRetry),
+    responseReviewWithheld: Schema.optional(Schema.Array(MessageId)),
   }),
   Schema.Struct({
     ...OrchestrationV2TurnItemJsonBaseFields,

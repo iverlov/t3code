@@ -9,6 +9,8 @@ import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as Digest from "effect/crypto/Digest";
+import * as DateTime from "effect/DateTime";
+import * as ResponseReviewReceipt from "./ResponseReviewReceipt.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import { ProviderAdapterTurnStartError } from "@t3tools/provider-core/server/ProviderAdapter";
 import { resumeTurnInput } from "@t3tools/provider-core/server/ProviderAdapter";
@@ -50,7 +52,12 @@ interface Batch {
   readonly publishedNodes: Set<string>;
   readonly publishedTexts: Map<MessageId, string>;
   readonly inputMessages: Set<MessageId>;
+  readonly drafts: Set<MessageId>;
   readonly reviewPermit: Semaphore.Semaphore;
+  readonly providerTurnIds: Set<string>;
+  readonly pendingSnapshots: Set<string>;
+  readonly backgroundEnds: Map<string, Event>;
+  terminalPublished: boolean;
   revision: number;
   reviewing: boolean;
   invalidated: boolean;
@@ -58,6 +65,7 @@ interface Batch {
   settled: boolean;
   characters: number;
   terminal?: Terminal;
+  terminalKeys?: ReadonlySet<string>;
 }
 
 const MAX_BUFFER_CHARACTERS = 2_000_000;
@@ -81,8 +89,27 @@ export const wrap = Effect.fn("AssistantResponseGate.wrap")(function* (
   const permit = yield* Semaphore.make(1);
   const batches = new Map<string, Batch>();
   const reviews = new Set<Fiber.Fiber<void>>();
+  const pendingTurns = new Set<string>();
+  const pendingWork = (batch: Batch) =>
+    batch.pendingSnapshots.size > 0 ||
+    [...batch.providerTurnIds].some((id) => pendingTurns.has(id));
   const byThread = (threadId: ThreadId) =>
     [...batches.values()].filter((batch) => batch.turn.threadId === threadId);
+  const withhold = Effect.fnUntraced(function* (batch: Batch) {
+    if (batch.drafts.size === 0) return;
+    const turnItem = ResponseReviewReceipt.withheld({
+      driver: runtime.driver,
+      threadId: batch.turn.threadId,
+      runId: batch.turn.runId,
+      nodeId: batch.turn.rootNodeId,
+      providerThreadId: batch.turn.providerThread.id,
+      providerTurnId: batch.terminal?.providerTurnId ?? null,
+      messageIds: [...batch.drafts],
+      at: yield* DateTime.now,
+    });
+    batch.drafts.clear();
+    yield* Queue.offer(output, { type: "turn_item.updated", driver: runtime.driver, turnItem });
+  });
   const cancelled = (terminal: Terminal): Terminal => ({
     type: "turn.terminal",
     driver: terminal.driver,
@@ -106,94 +133,105 @@ export const wrap = Effect.fn("AssistantResponseGate.wrap")(function* (
       code: "response_review_blocked",
       retryable: false,
       message:
-        "The response was withheld because review did not approve the current draft. No draft text was displayed.",
+        "The current assistant draft was withheld because response review did not approve it.",
     }),
   });
   // Per-event operations share the enclosing stream span.
-  const publish = Effect.fnUntraced(function* (batch: Batch) {
+  const publish = Effect.fnUntraced(function* (batch: Batch): Effect.fn.Return<void> {
     yield* Effect.forEach([...batch.progressFibers.values()], Fiber.join);
     const terminal = batch.terminal!;
-    if (batch.events.size === 0 && !batch.overflow && !batch.invalidated) {
-      yield* Queue.offer(output, terminal);
-      batch.settled = true;
-      if (batches.get(batch.turn.runId) === batch) batches.delete(batch.turn.runId);
-      return;
-    }
-    const messages = [...batch.events.values()].flatMap((event) =>
-      event.type === "message.updated" ? [event.message] : [],
-    );
-    const items = [...batch.events.values()].flatMap((event) =>
-      event.type === "turn_item.updated" && event.turnItem.type === "assistant_message"
-        ? [event.turnItem]
-        : [],
-    );
-    const coherent =
-      !batch.overflow &&
-      messages.length > 0 &&
-      messages.every(
-        (message) =>
-          !message.streaming &&
-          message.attachments.length === 0 &&
-          items.some(
-            (item) =>
-              item.messageId === message.id && !item.streaming && item.text === message.text,
-          ),
-      ) &&
-      items.every((item) =>
-        messages.some((message) => message.id === item.messageId && message.text === item.text),
-      );
-    const result = yield* Effect.gen(function* () {
-      if (!coherent || batch.invalidated) {
-        yield* Effect.logWarning("conversation-response-review.incomplete", {
-          messageCount: messages.length,
-          itemCount: items.length,
-          overflow: batch.overflow,
-          invalidated: batch.invalidated,
-        });
-        return yield* new AssistantResponseReviewError();
-      }
-      return yield* review({ turn: batch.turn, messages, phase: "final" });
-    }).pipe(Effect.timeout("2 minutes"), Effect.exit);
-    const approved = yield* Effect.gen(function* () {
-      if (Exit.isFailure(result)) {
-        if (Option.exists(Cause.findErrorOption(result.cause), isSuperseded))
-          batch.invalidated = true;
-        return undefined;
-      }
-      const replacements = new Map(result.value.map((message) => [message.id, message.text]));
-      const inputsHashes = new Map(result.value.map((message) => [message.id, message.inputsHash]));
-      if (
-        replacements.size !== messages.length ||
-        result.value.length !== messages.length ||
-        !messages.every((message) => typeof replacements.get(message.id) === "string")
-      ) {
-        return undefined;
-      }
-      const receipts = new Map(
-        yield* Effect.forEach(messages, (message) =>
-          Effect.gen(function* () {
-            const originalTextHash = yield* digests.digestHex(
-              Digest.sha256,
-              new TextEncoder().encode(message.text),
-            );
-            const publishedTextHash = yield* digests.digestHex(
-              Digest.sha256,
-              new TextEncoder().encode(replacements.get(message.id)!),
-            );
-            const inputsHash = inputsHashes.get(message.id);
-            return [
-              message.id,
-              {
-                originalTextHash,
-                publishedTextHash,
-                ...(inputsHash === undefined ? {} : { inputsHash }),
-              },
-            ] as const;
-          }),
+    while (batch.events.size > 0 || batch.overflow || batch.invalidated) {
+      const buffered = new Map(
+        [...batch.events].filter(
+          ([key]) => batch.terminalPublished || batch.terminalKeys?.has(key),
         ),
       );
-      return yield* Effect.forEach([...batch.events.values()], (event) =>
-        Effect.gen(function* (): Effect.fn.Return<Event> {
+      const ready =
+        pendingWork(batch) && !batch.overflow && !batch.invalidated
+          ? [...buffered.values()].flatMap((event) =>
+              event.type === "message.updated"
+                ? (messageSnapshot(batch, event.message.id)?.entries ?? [])
+                : [],
+            )
+          : [...buffered.entries()];
+      if (ready.length === 0 && !batch.overflow && !batch.invalidated) break;
+      const events = new Map(ready);
+      const messages = [...events.values()].flatMap((event) =>
+        event.type === "message.updated" ? [event.message] : [],
+      );
+      const items = [...events.values()].flatMap((event) =>
+        event.type === "turn_item.updated" && event.turnItem.type === "assistant_message"
+          ? [event.turnItem]
+          : [],
+      );
+      const coherent =
+        !batch.overflow &&
+        messages.length > 0 &&
+        messages.every(
+          (message) =>
+            !message.streaming &&
+            message.attachments.length === 0 &&
+            items.some(
+              (item) =>
+                item.messageId === message.id && !item.streaming && item.text === message.text,
+            ),
+        ) &&
+        items.every((item) =>
+          messages.some((message) => message.id === item.messageId && message.text === item.text),
+        );
+      const result = yield* Effect.gen(function* () {
+        if (!coherent || batch.invalidated) {
+          yield* Effect.logWarning("conversation-response-review.incomplete", {
+            messageCount: messages.length,
+            itemCount: items.length,
+            overflow: batch.overflow,
+            invalidated: batch.invalidated,
+          });
+          return yield* new AssistantResponseReviewError();
+        }
+        return yield* review({ turn: batch.turn, messages, phase: "final" });
+      }).pipe(Effect.timeout("2 minutes"), Effect.exit);
+      const approved = yield* Effect.gen(function* () {
+        if (Exit.isFailure(result)) {
+          if (Option.exists(Cause.findErrorOption(result.cause), isSuperseded))
+            batch.invalidated = true;
+          return undefined;
+        }
+        const replacements = new Map(result.value.map((message) => [message.id, message.text]));
+        const inputsHashes = new Map(
+          result.value.map((message) => [message.id, message.inputsHash]),
+        );
+        if (
+          replacements.size !== messages.length ||
+          result.value.length !== messages.length ||
+          !messages.every((message) => typeof replacements.get(message.id) === "string")
+        ) {
+          return undefined;
+        }
+        const receipts = new Map(
+          yield* Effect.forEach(messages, (message) =>
+            Effect.gen(function* () {
+              const originalTextHash = yield* digests.digestHex(
+                Digest.sha256,
+                new TextEncoder().encode(message.text),
+              );
+              const publishedTextHash = yield* digests.digestHex(
+                Digest.sha256,
+                new TextEncoder().encode(replacements.get(message.id)!),
+              );
+              const inputsHash = inputsHashes.get(message.id);
+              return [
+                message.id,
+                {
+                  originalTextHash,
+                  publishedTextHash,
+                  ...(inputsHash === undefined ? {} : { inputsHash }),
+                },
+              ] as const;
+            }),
+          ),
+        );
+        return [...events.values()].map((event): Event => {
           if (event.type === "message.updated") {
             const text = replacements.get(event.message.id)!;
             return {
@@ -217,18 +255,65 @@ export const wrap = Effect.fn("AssistantResponseGate.wrap")(function* (
               },
             };
           return event;
-        }),
-      );
-    });
-    yield* Effect.gen(function* () {
-      if (batch.settled) return;
+        });
+      });
+      yield* Effect.gen(function* () {
+        if (batch.settled) return;
+        if ([...events].some(([key, event]) => batch.events.get(key) !== event)) return;
+        if (batch.invalidated || approved === undefined) {
+          batch.settled = true;
+          yield* withhold(batch);
+          if (!batch.terminalPublished) {
+            yield* Queue.offer(output, batch.invalidated ? cancelled(terminal) : failed(terminal));
+            batch.terminalPublished = true;
+          }
+          batch.events.clear();
+        } else {
+          yield* Queue.offerAll(output, approved);
+          for (const event of approved) {
+            if (event.type === "message.updated") {
+              batch.publishedTexts.set(event.message.id, event.message.text);
+              batch.drafts.delete(event.message.id);
+              if (event.message.nodeId !== null) batch.publishedNodes.add(event.message.nodeId);
+            }
+          }
+          for (const [key, event] of events) {
+            batch.events.delete(key);
+            batch.characters -= eventCharacters(event);
+          }
+        }
+      }).pipe(permit.withPermits(1));
+      if (batch.settled) break;
+    }
+    if (!batch.terminalPublished) {
+      yield* Queue.offer(output, terminal);
+      batch.terminalPublished = true;
+    }
+    if (
+      !batch.settled &&
+      batch.events.size > 0 &&
+      (!pendingWork(batch) ||
+        [...batch.events.values()].some(
+          (event) =>
+            event.type === "message.updated" &&
+            messageSnapshot(batch, event.message.id) !== undefined,
+        ))
+    ) {
+      return yield* publish(batch);
+    }
+    batch.reviewing = false;
+    if (!pendingWork(batch)) {
+      yield* Queue.offerAll(output, [...batch.backgroundEnds.values()]);
       batch.settled = true;
-      if (batch.invalidated) yield* Queue.offer(output, cancelled(terminal));
-      else if (approved === undefined) yield* Queue.offer(output, failed(terminal));
-      else yield* Queue.offerAll(output, [...approved, terminal]);
-    }).pipe(permit.withPermits(1));
-    batch.events.clear();
-    if (batches.get(batch.turn.runId) === batch) batches.delete(batch.turn.runId);
+      if (batches.get(batch.turn.runId) === batch) batches.delete(batch.turn.runId);
+    }
+  });
+  const flush = Effect.fnUntraced(function* (batch: Batch) {
+    if (batch.reviewing) return;
+    batch.reviewing = true;
+    const fiber = yield* publish(batch).pipe(Effect.forkScoped);
+    reviews.add(fiber);
+    fiber.addObserver(() => reviews.delete(fiber));
   });
   const messageSnapshot = (batch: Batch, messageId: MessageId) => {
     const message = [...batch.events.values()].find(
@@ -268,6 +353,10 @@ export const wrap = Effect.fn("AssistantResponseGate.wrap")(function* (
   const startProgress = Effect.fnUntraced(function* (batch: Batch, messageId: MessageId) {
     if (batch.reviewing || batch.invalidated || batch.progressFibers.has(messageId)) return;
     const snapshot = messageSnapshot(batch, messageId);
+    if (batch.terminalPublished && snapshot !== undefined) {
+      yield* flush(batch);
+      return;
+    }
     if (
       snapshot === undefined ||
       batch.progressChecked.get(messageId) === snapshot.message.message.text
@@ -337,6 +426,7 @@ export const wrap = Effect.fn("AssistantResponseGate.wrap")(function* (
             batch.characters -= eventCharacters(event);
           }
           batch.publishedTexts.set(messageId, text);
+          batch.drafts.delete(messageId);
           if (ready.message.message.nodeId !== null)
             batch.publishedNodes.add(ready.message.message.nodeId);
           yield* Queue.offerAll(output, approved);
@@ -360,10 +450,14 @@ export const wrap = Effect.fn("AssistantResponseGate.wrap")(function* (
       for (const batch of byThread(threadId)) {
         if (messageId !== undefined && batch.inputMessages.has(messageId)) continue;
         if (messageId !== undefined) batch.inputMessages.add(messageId);
+        yield* withhold(batch);
         if (batch.reviewing && !batch.settled) {
           batch.invalidated = true;
           batch.settled = true;
-          if (batch.terminal !== undefined) yield* Queue.offer(output, cancelled(batch.terminal));
+          if (batch.terminal !== undefined && !batch.terminalPublished) {
+            yield* Queue.offer(output, cancelled(batch.terminal));
+            batch.terminalPublished = true;
+          }
         } else if (!batch.settled) {
           batch.revision++;
           batch.events.clear();
@@ -376,12 +470,49 @@ export const wrap = Effect.fn("AssistantResponseGate.wrap")(function* (
   const handle = Effect.fnUntraced(function* (event: Event) {
     let batch: Batch | undefined;
     let key: string | undefined;
-    if (event.type === "message.updated" && event.message.role === "assistant") {
+    if (event.type === "background_work.updated") {
+      if (event.pending) pendingTurns.add(event.providerTurnId);
+      else pendingTurns.delete(event.providerTurnId);
+      const owner = [...batches.values()].find((entry) =>
+        entry.providerTurnIds.has(event.providerTurnId),
+      );
+      if (!event.pending && owner !== undefined) {
+        owner.backgroundEnds.set(`turn:${event.providerTurnId}`, event);
+        if (owner.terminal !== undefined) yield* flush(owner);
+        return;
+      }
+    } else if (event.type === "provider_thread.updated") {
+      for (const owner of [...batches.values()].filter(
+        (entry) => entry.turn.providerThread.id === event.providerThread.id,
+      )) {
+        const key = `thread:${event.providerThread.id}`;
+        const pending =
+          event.pendingBackgroundWork === true ||
+          (event.providerThread.pendingBackgroundTasks?.length ?? 0) > 0;
+        if (pending) owner.pendingSnapshots.add(key);
+        else if (owner.pendingSnapshots.has(key)) {
+          owner.pendingSnapshots.delete(key);
+          owner.backgroundEnds.set(key, event);
+          if (owner.terminal !== undefined) yield* flush(owner);
+          return;
+        }
+      }
+    } else if (event.type === "provider_turn.updated") {
+      for (const owner of batches.values()) {
+        if (
+          owner.turn.providerThread.id === event.providerTurn.providerThreadId &&
+          owner.turn.attemptId === event.providerTurn.runAttemptId
+        )
+          owner.providerTurnIds.add(event.providerTurn.id);
+      }
+    } else if (event.type === "message.updated" && event.message.role === "assistant") {
       batch = event.message.runId === null ? undefined : batches.get(event.message.runId);
       if (batch?.publishedTexts.get(event.message.id) === event.message.text) return;
       key = `message:${event.message.id}`;
     } else if (event.type === "turn_item.updated" && event.turnItem.type === "assistant_message") {
       batch = event.turnItem.runId === null ? undefined : batches.get(event.turnItem.runId);
+      if (event.turnItem.providerTurnId !== null)
+        batch?.providerTurnIds.add(event.turnItem.providerTurnId);
       if (batch?.publishedTexts.get(event.turnItem.messageId) === event.turnItem.text) return;
       key = `item:${event.turnItem.id}`;
     } else if (event.type === "node.updated" && event.node.kind === "assistant_message") {
@@ -400,17 +531,17 @@ export const wrap = Effect.fn("AssistantResponseGate.wrap")(function* (
       if (batch !== undefined) {
         if (batch.reviewing) return;
         batch.terminal = event;
-        batch.reviewing = true;
-        if (event.status !== "completed" || (batch.events.size === 0 && !batch.overflow)) {
+        batch.terminalKeys = new Set(batch.events.keys());
+        batch.providerTurnIds.add(event.providerTurnId);
+        if (event.status !== "completed") {
+          yield* withhold(batch);
           batch.events.clear();
           batch.settled = true;
           yield* Queue.offer(output, event);
           batches.delete(batch.turn.runId);
           return;
         }
-        const fiber = yield* publish(batch).pipe(Effect.forkScoped);
-        reviews.add(fiber);
-        fiber.addObserver(() => reviews.delete(fiber));
+        yield* flush(batch);
         return;
       }
     } else if (event.type === "message.updated" && event.message.role === "user") {
@@ -420,7 +551,10 @@ export const wrap = Effect.fn("AssistantResponseGate.wrap")(function* (
     }
     if (key !== undefined) {
       // Unowned and post-terminal assistant snapshots cannot bypass review.
-      if (batch === undefined || batch.reviewing || batch.overflow) return;
+      if (batch === undefined || batch.settled || batch.overflow) return;
+      if (event.type === "message.updated") batch.drafts.add(event.message.id);
+      else if (event.type === "turn_item.updated" && event.turnItem.type === "assistant_message")
+        batch.drafts.add(event.turnItem.messageId);
       const size = eventCharacters(event);
       const previous = batch.events.get(key);
       batch.characters += size - (previous === undefined ? 0 : eventCharacters(previous));
@@ -471,7 +605,12 @@ export const wrap = Effect.fn("AssistantResponseGate.wrap")(function* (
       publishedNodes: new Set(),
       publishedTexts: new Map(),
       inputMessages: new Set([input.message.messageId]),
+      drafts: new Set(),
       reviewPermit: yield* Semaphore.make(1),
+      providerTurnIds: new Set(),
+      pendingSnapshots: new Set(),
+      backgroundEnds: new Map(),
+      terminalPublished: false,
       revision: 0,
       reviewing: false,
       invalidated: false,
