@@ -1,4 +1,4 @@
-import { ModelSelection, type MessageId } from "@t3tools/contracts";
+import { ModelSelection, type MessageId, isOrchestrationV2WorkActive } from "@t3tools/contracts";
 import * as Config from "effect/Config";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -10,6 +10,7 @@ import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.
 import * as ProviderInstallationGate from "../provider/ProviderInstallationGate.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as AssistantResponseGate from "./AssistantResponseGate.ts";
+import * as ConversationReviewInputs from "./ConversationReviewInputs.ts";
 
 export class ConversationResponseReview extends Context.Service<
   ConversationResponseReview,
@@ -48,8 +49,22 @@ const make = Effect.gen(function* () {
         return yield* new AssistantResponseGate.AssistantResponseReviewError();
       const readSources = Effect.fn("ConversationResponseReview.readSources")(function* () {
         const projection = yield* projections.getThreadProjection(input.turn.threadId);
+        const laterRuns = new Set(
+          projection.runs.filter((run) => run.ordinal > input.turn.runOrdinal).map((run) => run.id),
+        );
+        if (
+          projection.messages.some(
+            (message) =>
+              message.role === "user" && message.runId !== null && laterRuns.has(message.runId),
+          )
+        )
+          return yield* new AssistantResponseGate.AssistantResponseReviewSuperseded();
         const messages = projection.messages.filter(
-          (message) => message.runId !== input.turn.runId || message.role !== "assistant",
+          (message) =>
+            !input.messages.some((candidate) => candidate.id === message.id) &&
+            (message.runId !== input.turn.runId ||
+              message.role !== "assistant" ||
+              message.responseReview !== undefined),
         );
         if (messages.some((message) => message.streaming || message.attachments.length > 0))
           return yield* new AssistantResponseGate.AssistantResponseReviewError();
@@ -57,8 +72,10 @@ const make = Effect.gen(function* () {
           id: String(message.id),
           role: message.role,
           createdBy: message.createdBy,
+          creationSource: message.creationSource,
           senderThreadId: message.senderThreadId ?? null,
           text: message.text,
+          transient: false,
         }));
         const evidence = yield* Effect.forEach(
           projection.turnItems.filter((item) => item.type !== "assistant_message"),
@@ -70,15 +87,24 @@ const make = Effect.gen(function* () {
                 createdBy: "agent" as const,
                 senderThreadId: null,
                 text,
+                transient: isOrchestrationV2WorkActive(item.status),
               })),
             ),
         );
         return [...conversation, ...evidence];
       });
+      const initialProjection = yield* projections.getThreadProjection(input.turn.threadId);
+      const inputState = yield* ConversationReviewInputs.encodeInputs(initialProjection.messages);
+      const inputsHash = yield* digests.digestHex(
+        Digest.sha256,
+        new TextEncoder().encode(inputState),
+      );
       const sources = yield* readSources();
       if (!sources.some((source) => source.id === input.turn.message.messageId))
         return yield* new AssistantResponseGate.AssistantResponseReviewError();
-      const sourceText = yield* encode(sources);
+      const inputsText = yield* encode(
+        sources.filter((source) => source.role === "user" || source.role === "system"),
+      );
       let candidate = input.messages.map((message) => ({ id: message.id, text: message.text }));
       const quotedSources = [
         ...sources,
@@ -91,7 +117,12 @@ const make = Effect.gen(function* () {
         mode: "review" | "revise",
         findings: unknown = [],
       ) {
-        const packet = yield* encode({ sources: quotedSources, candidate, findings });
+        const packet = yield* encode({
+          sources: quotedSources,
+          candidate,
+          findings,
+          phase: input.phase ?? "final",
+        });
         if (packet.length > 2_000_000)
           return yield* new AssistantResponseGate.AssistantResponseReviewError();
         const packetHash = yield* digests.digestHex(
@@ -128,11 +159,29 @@ const make = Effect.gen(function* () {
           result.findings.length === 0 &&
           result.messages.length === 0
         ) {
-          if ((yield* encode(yield* readSources())) !== sourceText)
+          const latest = yield* readSources();
+          if (
+            (yield* encode(
+              latest.filter((source) => source.role === "user" || source.role === "system"),
+            )) !== inputsText ||
+            sources.some(
+              (source) =>
+                !source.transient &&
+                !latest.some((current) => current.id === source.id && current.text === source.text),
+            )
+          )
             return yield* new AssistantResponseGate.AssistantResponseReviewSuperseded();
-          return candidate;
+          const currentProjection = yield* projections.getThreadProjection(input.turn.threadId);
+          if (
+            (yield* ConversationReviewInputs.encodeInputs(currentProjection.messages)) !==
+            inputState
+          )
+            return yield* new AssistantResponseGate.AssistantResponseReviewSuperseded();
+          return candidate.map((message) => ({ ...message, inputsHash }));
         }
         if (result.verdict !== "revise" || result.findings.length === 0 || revision === 2)
+          return yield* new AssistantResponseGate.AssistantResponseReviewError();
+        if (input.phase === "progress")
           return yield* new AssistantResponseGate.AssistantResponseReviewError();
         if (!["codex", "claudeAgent"].includes(input.turn.providerThread.driver))
           return yield* new AssistantResponseGate.AssistantResponseReviewError();

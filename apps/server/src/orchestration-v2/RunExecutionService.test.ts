@@ -3517,6 +3517,57 @@ it.effect.each([
     }),
 );
 
+it.effect.each(["superseded", "write-error"] as const)(
+  "settles a rejected response publication without confusing input changes and write failures (%s)",
+  (outcome) =>
+    Effect.gen(function* () {
+      const now = yield* DateTime.now;
+      const { observed } = yield* captureRootRunTermination({
+        key: "response-publication-" + outcome,
+        shouldFinalizeRun: () => Effect.succeed(true),
+        events: (ids) =>
+          Stream.make(
+            {
+              type: "message.updated",
+              driver: ProviderDriverKind.make("codex"),
+              message: {
+                id: MessageId.make("reviewed-publication"),
+                threadId: ids.threadId,
+                runId: ids.runId,
+                nodeId: ids.rootNodeId,
+                role: "assistant",
+                text: "Approved response",
+                streaming: false,
+                attachments: [],
+                createdBy: "agent",
+                creationSource: "provider",
+                createdAt: now,
+                updatedAt: now,
+              },
+            },
+            rootTerminalEvent(ids, "completed"),
+          ),
+        ingestNormalized: Effect.fn("fixture.ingestReviewed")(function* (input) {
+          if (input.event.type === "message.updated") {
+            if (outcome === "superseded")
+              return yield* new ProviderEventIngestor.ProviderReviewPublicationSuperseded({
+                threadId: input.threadId,
+              });
+            return yield* new ProviderEventIngestor.ProviderEventPublishError({
+              providerSessionId: input.providerSessionId,
+              eventCount: 1,
+            });
+          }
+          return [];
+        }),
+      });
+      assert.deepEqual(observed, [
+        outcome === "superseded" ? "run:cancelled" : "run:failed",
+        "pull-requests-refreshed",
+      ]);
+    }),
+);
+
 it.effect("does not interrupt an ended provider when its terminal write fails", () =>
   Effect.gen(function* () {
     const interrupts = yield* Ref.make(0);

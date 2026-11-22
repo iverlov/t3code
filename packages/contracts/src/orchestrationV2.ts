@@ -1429,6 +1429,12 @@ export type OrchestrationV2Notification = typeof OrchestrationV2Notification.Typ
 export const OrchestrationV2IdleCompaction = Schema.Literals(["beforeCacheExpires", "onReturn"]);
 export type OrchestrationV2IdleCompaction = typeof OrchestrationV2IdleCompaction.Type;
 
+const ResponseReview = Schema.Struct({
+  originalTextHash: Schema.String,
+  publishedTextHash: Schema.String,
+  inputsHash: Schema.optional(Schema.String),
+});
+
 export const OrchestrationV2ConversationMessage = Schema.Struct({
   notification: Schema.optional(OrchestrationV2Notification),
   ...OrchestrationV2CreationFields,
@@ -1449,12 +1455,7 @@ export const OrchestrationV2ConversationMessage = Schema.Struct({
   nodeId: Schema.NullOr(NodeId),
   role: Schema.Literals(["user", "assistant", "system"]),
   text: Schema.String,
-  responseReview: Schema.optional(
-    Schema.Struct({
-      originalTextHash: Schema.String,
-      publishedTextHash: Schema.String,
-    }),
-  ),
+  responseReview: Schema.optional(ResponseReview),
   context: Schema.optional(OrchestrationMessageContext),
   attachments: Schema.Array(ChatAttachment),
   streaming: Schema.Boolean,
@@ -1781,6 +1782,7 @@ export const OrchestrationV2TurnItem = Schema.Union([
   Schema.Struct({
     ...OrchestrationV2TurnItemBaseFields,
     type: Schema.Literal("assistant_message"),
+    responseReview: Schema.optional(ResponseReview),
     phase: Schema.optional(AssistantMessagePhase),
     messageId: MessageId,
     text: Schema.String,
@@ -2670,6 +2672,7 @@ export const OrchestrationV2TurnItemJson = Schema.Union([
   Schema.Struct({
     ...OrchestrationV2TurnItemJsonBaseFields,
     type: Schema.Literal("assistant_message"),
+    responseReview: Schema.optional(ResponseReview),
     phase: Schema.optional(AssistantMessagePhase),
     messageId: MessageId,
     text: Schema.String,

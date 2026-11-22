@@ -1747,6 +1747,7 @@ export const layer: Layer.Layer<
           return { event, accepted };
         });
         // Per-event ingestion avoids adding a span for every provider snapshot.
+        let reviewPublicationSuperseded = false;
         const ingestDelivered = Effect.fnUntraced(function* (
           event: ProviderAdapter.ProviderAdapterV2Event,
           deliveredEvent: ProviderAdapter.ProviderAdapterV2Event,
@@ -1761,46 +1762,56 @@ export const layer: Layer.Layer<
           if (event.type === "provider_turn.updated" && !nativeChildTurn) {
             firstRootProviderTurnId ??= event.providerTurn.id;
           }
-          const storedEvents = yield* providerEventIngestor.ingestNormalized({
-            analyticsContext: nativeChildTurn
-              ? {
-                  ...analyticsContext,
-                  origin: NATIVE_SUBAGENT_TURN_ORIGIN,
-                  segment: "native_child",
-                }
-              : {
-                  ...analyticsContext,
-                  segment:
-                    event.type === "provider_turn.updated" &&
-                    event.providerTurn.id !== firstRootProviderTurnId
-                      ? "continuation"
-                      : input.attempt.reason,
-                },
-            providerSessionId: input.providerSessionId,
-            providerInstanceId: input.run.providerInstanceId,
-            threadId: input.run.threadId,
-            runId: input.run.id,
-            nodeId: input.rootNode.id,
-            event: deliveredEvent,
-            ...(isRootProviderThreadUpdate
-              ? rootTerminalAlreadySeen
+          const storedEvents = yield* providerEventIngestor
+            .ingestNormalized({
+              analyticsContext: nativeChildTurn
                 ? {
-                    writeIfProviderThreadOwner: {
-                      providerThreadId: input.providerThread.id,
-                      runId: input.run.id,
-                      activeAttemptId: input.attempt.id,
-                      expectedLastRunOrdinal: input.run.ordinal,
-                    },
+                    ...analyticsContext,
+                    origin: NATIVE_SUBAGENT_TURN_ORIGIN,
+                    segment: "native_child",
                   }
                 : {
-                    writeIfRunCurrent: {
-                      runId: input.run.id,
-                      activeAttemptId: input.attempt.id,
-                      expectedStatus: "running" as const,
-                    },
-                  }
-              : {}),
-          });
+                    ...analyticsContext,
+                    segment:
+                      event.type === "provider_turn.updated" &&
+                      event.providerTurn.id !== firstRootProviderTurnId
+                        ? "continuation"
+                        : input.attempt.reason,
+                  },
+              providerSessionId: input.providerSessionId,
+              providerInstanceId: input.run.providerInstanceId,
+              threadId: input.run.threadId,
+              runId: input.run.id,
+              nodeId: input.rootNode.id,
+              event: deliveredEvent,
+              ...(isRootProviderThreadUpdate
+                ? rootTerminalAlreadySeen
+                  ? {
+                      writeIfProviderThreadOwner: {
+                        providerThreadId: input.providerThread.id,
+                        runId: input.run.id,
+                        activeAttemptId: input.attempt.id,
+                        expectedLastRunOrdinal: input.run.ordinal,
+                      },
+                    }
+                  : {
+                      writeIfRunCurrent: {
+                        runId: input.run.id,
+                        activeAttemptId: input.attempt.id,
+                        expectedStatus: "running" as const,
+                      },
+                    }
+                : {}),
+            })
+            .pipe(
+              Effect.catchTags({
+                ProviderReviewPublicationSuperseded: () =>
+                  Effect.sync(() => {
+                    reviewPublicationSuperseded = true;
+                    return [];
+                  }),
+              }),
+            );
           if (isRootProviderThreadUpdate && rootTerminalAlreadySeen && storedEvents.length === 0) {
             yield* Ref.set(providerThreadOwnerLost, true);
           }
@@ -1869,6 +1880,17 @@ export const layer: Layer.Layer<
           accepted: boolean;
         }) {
           if (!accepted) return;
+          if (event.type === "turn.terminal" && reviewPublicationSuperseded)
+            event = {
+              type: "turn.terminal",
+              driver: event.driver,
+              providerThreadId: event.providerThreadId,
+              providerTurnId: event.providerTurnId,
+              runOrdinal: event.runOrdinal,
+              status: "cancelled",
+              failure: null,
+              threadDisposition: event.threadDisposition,
+            };
           if (
             event.type === "provider_turn.updated" &&
             event.providerTurn.runAttemptId === input.attempt.id &&

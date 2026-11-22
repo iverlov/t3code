@@ -38,6 +38,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as SqlError from "effect/sql/SqlError";
 import * as Stream from "effect/Stream";
 import * as Tracer from "effect/Tracer";
+import * as Digest from "effect/crypto/Digest";
 
 import { toolOutputImages } from "@t3tools/shared/toolOutput";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
@@ -516,6 +517,142 @@ it.effect(
       assert.deepEqual((yield* projectionStore.getThreadProjection(threadId)).turnItems, [
         validEvent.turnItem,
       ]);
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect.each(["stale-message", "stale-item", "message-first", "item-first"] as const)(
+  "serializes reviewed publication with input and preserves its other representation (%s)",
+  (scenario) =>
+    Effect.gen(function* () {
+      const sink = yield* EventSink.EventSinkV2;
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const ingestor = yield* ProviderEventIngestor.ProviderEventIngestorV2;
+      const commands = yield* ThreadCommandExecutor.ThreadCommandExecutor;
+      const ids = yield* IdAllocator.IdAllocatorV2;
+      const digests = yield* Digest.Digest.pipe(Effect.provide(Digest.layerWebCrypto));
+      const now = yield* DateTime.now;
+      const created = yield* threadCreatedEvent(now);
+      const threadId = created.threadId;
+      yield* sink.write({ events: [created] });
+      const providerSessionId = yield* ids.allocate.providerSession({
+        providerInstanceId: modelSelection.instanceId,
+        threadId,
+      });
+      const text = "Approved fixture response.";
+      const textHash = yield* digests.digestHex(Digest.sha256, new TextEncoder().encode(text));
+      const inputsHash = yield* digests.digestHex(Digest.sha256, new TextEncoder().encode("[]"));
+      const messageId = MessageId.make("reviewed-answer");
+      const stamp = { originalTextHash: textHash, publishedTextHash: textHash, inputsHash };
+      const message = {
+        id: messageId,
+        threadId,
+        runId: null,
+        nodeId: null,
+        role: "assistant" as const,
+        text,
+        attachments: [],
+        streaming: false,
+        createdBy: "agent" as const,
+        creationSource: "provider" as const,
+        createdAt: now,
+        updatedAt: now,
+        responseReview: stamp,
+      };
+      const messageEvent: ProviderAdapter.ProviderAdapterV2Event = {
+        type: "message.updated",
+        driver: CODEX_DRIVER,
+        message,
+      };
+      const itemEvent: ProviderAdapter.ProviderAdapterV2Event = {
+        type: "turn_item.updated",
+        driver: CODEX_DRIVER,
+        turnItem: {
+          type: "assistant_message",
+          id: TurnItemId.make("reviewed-item"),
+          threadId,
+          runId: null,
+          nodeId: null,
+          providerThreadId: ids.derive.providerThread({
+            driver: CODEX_DRIVER,
+            nativeThreadId: "native-thread",
+          }),
+          providerTurnId: ids.derive.providerTurn({
+            driver: CODEX_DRIVER,
+            nativeTurnId: "review-turn",
+          }),
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal: 1,
+          status: "completed",
+          title: null,
+          startedAt: now,
+          completedAt: now,
+          updatedAt: now,
+          messageId,
+          text,
+          streaming: false,
+          responseReview: stamp,
+        },
+      };
+      const input = {
+        providerSessionId,
+        providerInstanceId: modelSelection.instanceId,
+        threadId,
+      };
+      if (scenario === "message-first" || scenario === "item-first")
+        yield* ingestor.ingestNormalized({
+          ...input,
+          event: scenario === "message-first" ? messageEvent : itemEvent,
+        });
+      const inputStored = yield* Deferred.make<void>();
+      const releaseInput = yield* Deferred.make<void>();
+      const storing = yield* commands
+        .withLock(
+          threadId,
+          Effect.gen(function* () {
+            yield* sink.write({
+              events: [
+                {
+                  id: yield* ids.allocate.event({ threadId }),
+                  type: "message.updated",
+                  threadId,
+                  occurredAt: now,
+                  payload: {
+                    ...message,
+                    id: MessageId.make("new-direction"),
+                    role: "user",
+                    text: "New direction",
+                    createdBy: "user",
+                    creationSource: "web",
+                    responseReview: undefined,
+                  },
+                },
+              ],
+            });
+            yield* Deferred.succeed(inputStored, undefined);
+            yield* Deferred.await(releaseInput);
+          }),
+        )
+        .pipe(Effect.forkScoped);
+      yield* Deferred.await(inputStored);
+      const event =
+        scenario === "stale-item" || scenario === "message-first" ? itemEvent : messageEvent;
+      const publishing = yield* ingestor
+        .ingestNormalized({ ...input, event })
+        .pipe(Effect.exit, Effect.forkScoped);
+      assert.isUndefined(publishing.pollUnsafe());
+      yield* Deferred.succeed(releaseInput, undefined);
+      yield* Fiber.join(storing);
+      const result = yield* Fiber.join(publishing);
+      assert.equal(
+        Exit.isSuccess(result),
+        scenario === "message-first" || scenario === "item-first",
+      );
+      const projection = yield* store.getThreadProjection(threadId);
+      const answers = projection.messages.filter((entry) => entry.role === "assistant");
+      const items = projection.turnItems.filter((entry) => entry.type === "assistant_message");
+      assert.equal(answers.length, scenario.startsWith("stale") ? 0 : 1);
+      assert.equal(items.length, scenario.startsWith("stale") ? 0 : 1);
     }).pipe(Effect.provide(layerTest)),
 );
 

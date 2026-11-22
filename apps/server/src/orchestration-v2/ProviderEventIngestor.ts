@@ -23,6 +23,7 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
+import * as Digest from "effect/crypto/Digest";
 import * as SqlError from "effect/sql/SqlError";
 
 import { AgentScope } from "@t3tools/shared/AgentScope";
@@ -42,6 +43,16 @@ import { makeProviderFailureTurnItem } from "@t3tools/provider-core/server/failu
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import { stripUnservedToolOutputImageBytes } from "./toolOutputImageBytes.ts";
 import { boundFileChangeForStorage } from "./WireProjection.ts";
+import * as ConversationReviewInputs from "./ConversationReviewInputs.ts";
+
+export class ProviderReviewPublicationSuperseded extends Schema.TaggedError<ProviderReviewPublicationSuperseded>()(
+  "ProviderReviewPublicationSuperseded",
+  { threadId: ThreadId },
+) {
+  override get message() {
+    return "The response approval was superseded by newer conversation input.";
+  }
+}
 
 export class ProviderEventNormalizeError extends Schema.TaggedError<ProviderEventNormalizeError>()(
   "ProviderEventNormalizeError",
@@ -82,6 +93,7 @@ const retryLockTimeout = <A, R>(write: Effect.Effect<A, EventSink.EventSinkV2Err
 export const ProviderEventIngestorV2Error = Schema.Union([
   ProviderEventNormalizeError,
   ProviderEventPublishError,
+  ProviderReviewPublicationSuperseded,
 ]);
 export type ProviderEventIngestorV2Error = typeof ProviderEventIngestorV2Error.Type;
 
@@ -254,6 +266,7 @@ export const layer: Layer.Layer<
     const projections = yield* ProjectionStore.ProjectionStoreV2;
     const idAllocator = yield* IdAllocator.IdAllocatorV2;
     const threadCommands = yield* ThreadCommandExecutor.ThreadCommandExecutor;
+    const digests = yield* Digest.Digest.pipe(Effect.provide(Digest.layerWebCrypto));
     const analytics = yield* ProviderTurnAnalytics;
     const agentScope = yield* AgentScope;
     const instances = yield* ProviderInstanceRegistry.ProviderInstanceRegistry;
@@ -881,10 +894,92 @@ export const layer: Layer.Layer<
                   });
                 }),
               ),
-              (effect) =>
-                input.event.type === "app_thread.created"
+              (effect) => {
+                const artifact =
+                  input.event.type === "message.updated" && input.event.message.role === "assistant"
+                    ? {
+                        messageId: input.event.message.id,
+                        text: input.event.message.text,
+                        review: input.event.message.responseReview,
+                      }
+                    : input.event.type === "turn_item.updated" &&
+                        input.event.turnItem.type === "assistant_message"
+                      ? {
+                          messageId: input.event.turnItem.messageId,
+                          text: input.event.turnItem.text,
+                          review: input.event.turnItem.responseReview,
+                        }
+                      : undefined;
+                const review = artifact?.review;
+                if (artifact !== undefined && review?.inputsHash !== undefined)
+                  return threadCommands.withLock(
+                    input.threadId,
+                    Effect.gen(function* () {
+                      const projection = yield* projections
+                        .getThreadProjection(input.threadId)
+                        .pipe(
+                          Effect.mapError(
+                            (cause) =>
+                              new ProviderEventPublishError({
+                                providerSessionId: input.providerSessionId,
+                                eventCount: 1,
+                                cause,
+                              }),
+                          ),
+                        );
+                      const bodyHash = yield* digests.digestHex(
+                        Digest.sha256,
+                        new TextEncoder().encode(artifact.text),
+                      );
+                      if (bodyHash !== review.publishedTextHash)
+                        return yield* new ProviderEventNormalizeError({
+                          providerSessionId: input.providerSessionId,
+                          threadId: input.threadId,
+                          eventType: input.event.type,
+                        });
+                      const matchingReceipt =
+                        projection.messages.some(
+                          (message) =>
+                            message.id === artifact.messageId &&
+                            message.responseReview?.inputsHash === review.inputsHash &&
+                            message.responseReview?.publishedTextHash === bodyHash,
+                        ) ||
+                        projection.turnItems.some(
+                          (item) =>
+                            item.type === "assistant_message" &&
+                            item.messageId === artifact.messageId &&
+                            item.responseReview?.inputsHash === review.inputsHash &&
+                            item.responseReview?.publishedTextHash === bodyHash,
+                        );
+                      if (!matchingReceipt) {
+                        const inputs = yield* ConversationReviewInputs.encodeInputs(
+                          projection.messages,
+                        ).pipe(
+                          Effect.mapError(
+                            (cause) =>
+                              new ProviderEventPublishError({
+                                providerSessionId: input.providerSessionId,
+                                eventCount: 1,
+                                cause,
+                              }),
+                          ),
+                        );
+                        const inputsHash = yield* digests.digestHex(
+                          Digest.sha256,
+                          new TextEncoder().encode(inputs),
+                        );
+                        if (inputsHash !== review.inputsHash)
+                          return yield* new ProviderReviewPublicationSuperseded({
+                            threadId: input.threadId,
+                          });
+                      }
+                      return yield* effect;
+                    }),
+                  );
+                return input.event.type === "app_thread.created"
                   ? threadCommands.withLock(input.event.appThread.id, effect)
-                  : effect,
+                  : effect;
+              },
             ),
         ),
     });

@@ -30,10 +30,14 @@ it.effect.each([
   "wrong-hash",
   "changed-source",
   "limit",
+  "progress-reject",
+  "new-evidence",
+  "queued-before-review",
 ] as const)("conversation review validates evidence and fresh revisions (%s)", (outcome) =>
   Effect.gen(function* () {
     const calls = yield* Ref.make<ReadonlyArray<string>>([]);
     const sourceText = yield* Ref.make("Use the approved source.");
+    const evidenceReady = yield* Ref.make(false);
     const authorMessageId = MessageId.make("draft");
     const instance = {
       instanceId: modelSelection.instanceId,
@@ -55,20 +59,24 @@ it.effect.each([
             yield* Ref.update(calls, (values) => [...values, input.mode]);
             const count = (yield* Ref.get(calls)).length;
             if (outcome === "changed-source") yield* Ref.set(sourceText, "The source was edited.");
+            if (outcome === "new-evidence") yield* Ref.set(evidenceReady, true);
             const revise =
               (outcome === "correct" && count === 1) ||
               outcome === "limit" ||
               outcome === "bad-quote";
+            const rejectProgress = outcome === "progress-reject";
             return {
               packetHash: outcome === "wrong-hash" ? "different" : input.packetHash,
               verdict:
-                input.mode === "revise" || revise ? ("revise" as const) : ("approve" as const),
+                input.mode === "revise" || revise || rejectProgress
+                  ? ("revise" as const)
+                  : ("approve" as const),
               messages:
                 input.mode === "revise"
                   ? [{ id: authorMessageId, text: "Corrected response" }]
                   : [],
               findings:
-                revise && input.mode === "review"
+                (revise || rejectProgress) && input.mode === "review"
                   ? [
                       {
                         sourceId: "source",
@@ -92,10 +100,16 @@ it.effect.each([
           }),
           Layer.mock(ProjectionStore.ProjectionStoreV2)({
             getThreadProjection: () =>
-              Ref.get(sourceText).pipe(
+              Effect.all([Ref.get(sourceText), Ref.get(evidenceReady)]).pipe(
                 Effect.map(
-                  (text) =>
+                  ([text, ready]) =>
                     ({
+                      runs: [
+                        { id: RunId.make("current-run"), ordinal: 1 },
+                        ...(outcome === "queued-before-review"
+                          ? [{ id: RunId.make("next-run"), ordinal: 2 }]
+                          : []),
+                      ],
                       messages: [
                         {
                           id: MessageId.make("source"),
@@ -106,8 +120,30 @@ it.effect.each([
                           streaming: false,
                           attachments: [],
                         },
+                        ...(outcome === "queued-before-review"
+                          ? [
+                              {
+                                id: MessageId.make("next-source"),
+                                role: "user",
+                                text: "New direction",
+                                runId: RunId.make("next-run"),
+                                createdBy: "user",
+                                streaming: false,
+                                attachments: [],
+                              },
+                            ]
+                          : []),
                       ],
-                      turnItems: [],
+                      turnItems: ready
+                        ? [
+                            {
+                              id: "completed-tool",
+                              type: "command_execution",
+                              status: "completed",
+                              output: "New evidence",
+                            },
+                          ]
+                        : [],
                     }) as unknown as OrchestrationV2ThreadProjection,
                 ),
               ),
@@ -121,6 +157,7 @@ it.effect.each([
         turn: {
           threadId: ThreadId.make("thread"),
           runId: RunId.make("current-run"),
+          runOrdinal: 1,
           providerThread: { driver: ProviderDriverKind.make("claudeAgent") },
           runtimePolicy: { cwd: process.cwd() },
           message: { messageId: MessageId.make("source") },
@@ -131,6 +168,9 @@ it.effect.each([
             text: "Draft response",
           } as OrchestrationV2ThreadProjection["messages"][number],
         ],
+        ...(outcome === "progress-reject" || outcome === "new-evidence"
+          ? { phase: "progress" as const }
+          : {}),
       });
     }).pipe(
       Effect.provide(layer),
@@ -140,7 +180,10 @@ it.effect.each([
       ),
       Effect.exit,
     );
-    assert.equal(Exit.isSuccess(result), outcome === "approve" || outcome === "correct");
+    assert.equal(
+      Exit.isSuccess(result),
+      outcome === "approve" || outcome === "correct" || outcome === "new-evidence",
+    );
     if (Exit.isSuccess(result))
       assert.equal(
         result.value[0]?.text,
@@ -152,7 +195,9 @@ it.effect.each([
         ? ["review", "revise", "review"]
         : outcome === "limit"
           ? ["review", "revise", "review", "revise", "review"]
-          : ["review"],
+          : outcome === "queued-before-review"
+            ? []
+            : ["review"],
     );
   }),
 );

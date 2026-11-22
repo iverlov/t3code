@@ -21,6 +21,7 @@ type Terminal = Extract<Event, { type: "turn.terminal" }>;
 export interface ReviewInput {
   readonly turn: Turn;
   readonly messages: ReadonlyArray<OrchestrationV2ConversationMessage>;
+  readonly phase?: "progress" | "final";
 }
 
 export class AssistantResponseReviewError extends Schema.TaggedError<AssistantResponseReviewError>()(
@@ -37,13 +38,20 @@ const isSuperseded = Schema.is(AssistantResponseReviewSuperseded);
 export type Review = (
   input: ReviewInput,
 ) => Effect.Effect<
-  ReadonlyArray<{ readonly id: MessageId; readonly text: string }>,
+  ReadonlyArray<{ readonly id: MessageId; readonly text: string; readonly inputsHash?: string }>,
   AssistantResponseReviewError | AssistantResponseReviewSuperseded
 >;
 
 interface Batch {
   readonly turn: Turn;
   readonly events: Map<string, Event>;
+  readonly progressFibers: Map<MessageId, Fiber.Fiber<void>>;
+  readonly progressChecked: Map<MessageId, string>;
+  readonly publishedNodes: Set<string>;
+  readonly publishedTexts: Map<MessageId, string>;
+  readonly inputMessages: Set<MessageId>;
+  readonly reviewPermit: Semaphore.Semaphore;
+  revision: number;
   reviewing: boolean;
   invalidated: boolean;
   overflow: boolean;
@@ -103,7 +111,14 @@ export const wrap = Effect.fn("AssistantResponseGate.wrap")(function* (
   });
   // Per-event operations share the enclosing stream span.
   const publish = Effect.fnUntraced(function* (batch: Batch) {
+    yield* Effect.forEach([...batch.progressFibers.values()], Fiber.join);
     const terminal = batch.terminal!;
+    if (batch.events.size === 0 && !batch.overflow && !batch.invalidated) {
+      yield* Queue.offer(output, terminal);
+      batch.settled = true;
+      if (batches.get(batch.turn.runId) === batch) batches.delete(batch.turn.runId);
+      return;
+    }
     const messages = [...batch.events.values()].flatMap((event) =>
       event.type === "message.updated" ? [event.message] : [],
     );
@@ -137,7 +152,7 @@ export const wrap = Effect.fn("AssistantResponseGate.wrap")(function* (
         });
         return yield* new AssistantResponseReviewError();
       }
-      return yield* review({ turn: batch.turn, messages });
+      return yield* review({ turn: batch.turn, messages, phase: "final" });
     }).pipe(Effect.timeout("2 minutes"), Effect.exit);
     const approved = yield* Effect.gen(function* () {
       if (Exit.isFailure(result)) {
@@ -146,6 +161,7 @@ export const wrap = Effect.fn("AssistantResponseGate.wrap")(function* (
         return undefined;
       }
       const replacements = new Map(result.value.map((message) => [message.id, message.text]));
+      const inputsHashes = new Map(result.value.map((message) => [message.id, message.inputsHash]));
       if (
         replacements.size !== messages.length ||
         result.value.length !== messages.length ||
@@ -153,25 +169,40 @@ export const wrap = Effect.fn("AssistantResponseGate.wrap")(function* (
       ) {
         return undefined;
       }
+      const receipts = new Map(
+        yield* Effect.forEach(messages, (message) =>
+          Effect.gen(function* () {
+            const originalTextHash = yield* digests.digestHex(
+              Digest.sha256,
+              new TextEncoder().encode(message.text),
+            );
+            const publishedTextHash = yield* digests.digestHex(
+              Digest.sha256,
+              new TextEncoder().encode(replacements.get(message.id)!),
+            );
+            const inputsHash = inputsHashes.get(message.id);
+            return [
+              message.id,
+              {
+                originalTextHash,
+                publishedTextHash,
+                ...(inputsHash === undefined ? {} : { inputsHash }),
+              },
+            ] as const;
+          }),
+        ),
+      );
       return yield* Effect.forEach([...batch.events.values()], (event) =>
         Effect.gen(function* (): Effect.fn.Return<Event> {
           if (event.type === "message.updated") {
             const text = replacements.get(event.message.id)!;
-            const originalTextHash = yield* digests.digestHex(
-              Digest.sha256,
-              new TextEncoder().encode(event.message.text),
-            );
-            const publishedTextHash = yield* digests.digestHex(
-              Digest.sha256,
-              new TextEncoder().encode(text),
-            );
             return {
               ...event,
               message: {
                 ...event.message,
                 text,
                 streaming: false,
-                responseReview: { originalTextHash, publishedTextHash },
+                responseReview: receipts.get(event.message.id)!,
               },
             };
           }
@@ -182,6 +213,7 @@ export const wrap = Effect.fn("AssistantResponseGate.wrap")(function* (
                 ...event.turnItem,
                 text: replacements.get(event.turnItem.messageId)!,
                 streaming: false,
+                responseReview: receipts.get(event.turnItem.messageId)!,
               },
             };
           return event;
@@ -198,14 +230,146 @@ export const wrap = Effect.fn("AssistantResponseGate.wrap")(function* (
     batch.events.clear();
     if (batches.get(batch.turn.runId) === batch) batches.delete(batch.turn.runId);
   });
-  const invalidate = Effect.fn("AssistantResponseGate.invalidate")(function* (threadId: ThreadId) {
+  const messageSnapshot = (batch: Batch, messageId: MessageId) => {
+    const message = [...batch.events.values()].find(
+      (event) => event.type === "message.updated" && event.message.id === messageId,
+    );
+    if (
+      message?.type !== "message.updated" ||
+      message.message.streaming ||
+      message.message.attachments.length > 0
+    )
+      return;
+    const items = [...batch.events.values()].filter(
+      (event) =>
+        event.type === "turn_item.updated" &&
+        event.turnItem.type === "assistant_message" &&
+        event.turnItem.messageId === messageId,
+    );
+    if (
+      items.length === 0 ||
+      items.some(
+        (event) =>
+          event.type !== "turn_item.updated" ||
+          event.turnItem.type !== "assistant_message" ||
+          event.turnItem.streaming ||
+          event.turnItem.text !== message.message.text,
+      )
+    )
+      return;
+    const entries = [...batch.events.entries()].filter(
+      ([, event]) =>
+        event === message ||
+        items.includes(event) ||
+        (event.type === "node.updated" && event.node.id === message.message.nodeId),
+    );
+    return { message, entries };
+  };
+  const startProgress = Effect.fnUntraced(function* (batch: Batch, messageId: MessageId) {
+    if (batch.reviewing || batch.invalidated || batch.progressFibers.has(messageId)) return;
+    const snapshot = messageSnapshot(batch, messageId);
+    if (
+      snapshot === undefined ||
+      batch.progressChecked.get(messageId) === snapshot.message.message.text
+    )
+      return;
+    const work = Effect.gen(function* () {
+      while (!batch.reviewing && !batch.invalidated) {
+        const current = messageSnapshot(batch, messageId);
+        if (
+          current === undefined ||
+          batch.progressChecked.get(messageId) === current.message.message.text
+        )
+          return;
+        const text = current.message.message.text;
+        const revision = batch.revision;
+        batch.progressChecked.set(messageId, text);
+        const result = yield* review({
+          turn: batch.turn,
+          messages: [current.message.message],
+          phase: "progress",
+        }).pipe(Effect.timeout("2 minutes"), Effect.exit);
+        if (revision !== batch.revision) return;
+        const latest = messageSnapshot(batch, messageId);
+        if (latest?.message.message.text !== text) continue;
+        if (Exit.isFailure(result)) {
+          if (Option.exists(Cause.findErrorOption(result.cause), isSuperseded))
+            batch.invalidated = true;
+          return;
+        }
+        if (
+          result.value.length !== 1 ||
+          result.value[0]?.id !== messageId ||
+          result.value[0].text !== text
+        )
+          return;
+        const hash = yield* digests.digestHex(Digest.sha256, new TextEncoder().encode(text));
+        const inputsHash = result.value[0].inputsHash;
+        const responseReview = {
+          originalTextHash: hash,
+          publishedTextHash: hash,
+          ...(inputsHash === undefined ? {} : { inputsHash }),
+        };
+        yield* Effect.gen(function* () {
+          const ready = messageSnapshot(batch, messageId);
+          if (
+            batch.invalidated ||
+            batch.settled ||
+            revision !== batch.revision ||
+            ready?.message.message.text !== text
+          )
+            return;
+          const approved = ready.entries.map(([, event]): Event =>
+            event.type === "message.updated"
+              ? {
+                  ...event,
+                  message: {
+                    ...event.message,
+                    responseReview,
+                  },
+                }
+              : event.type === "turn_item.updated" && event.turnItem.type === "assistant_message"
+                ? { ...event, turnItem: { ...event.turnItem, responseReview } }
+                : event,
+          );
+          for (const [key, event] of ready.entries) {
+            batch.events.delete(key);
+            batch.characters -= eventCharacters(event);
+          }
+          batch.publishedTexts.set(messageId, text);
+          if (ready.message.message.nodeId !== null)
+            batch.publishedNodes.add(ready.message.message.nodeId);
+          yield* Queue.offerAll(output, approved);
+        }).pipe(permit.withPermits(1));
+        return;
+      }
+    }).pipe(batch.reviewPermit.withPermits(1));
+    const fiber = yield* work.pipe(Effect.forkScoped);
+    batch.progressFibers.set(messageId, fiber);
+    reviews.add(fiber);
+    fiber.addObserver(() => {
+      batch.progressFibers.delete(messageId);
+      reviews.delete(fiber);
+    });
+  });
+  const invalidate = Effect.fn("AssistantResponseGate.invalidate")(function* (
+    threadId: ThreadId,
+    messageId?: MessageId,
+  ) {
     yield* Effect.gen(function* () {
-      for (const batch of byThread(threadId))
+      for (const batch of byThread(threadId)) {
+        if (messageId !== undefined && batch.inputMessages.has(messageId)) continue;
+        if (messageId !== undefined) batch.inputMessages.add(messageId);
         if (batch.reviewing && !batch.settled) {
           batch.invalidated = true;
           batch.settled = true;
           if (batch.terminal !== undefined) yield* Queue.offer(output, cancelled(batch.terminal));
+        } else if (!batch.settled) {
+          batch.revision++;
+          batch.events.clear();
+          batch.characters = 0;
         }
+      }
     }).pipe(permit.withPermits(1));
   });
   // Buffer whole snapshots once; token-by-token updates must not grow the retained queue.
@@ -214,12 +378,18 @@ export const wrap = Effect.fn("AssistantResponseGate.wrap")(function* (
     let key: string | undefined;
     if (event.type === "message.updated" && event.message.role === "assistant") {
       batch = event.message.runId === null ? undefined : batches.get(event.message.runId);
+      if (batch?.publishedTexts.get(event.message.id) === event.message.text) return;
       key = `message:${event.message.id}`;
     } else if (event.type === "turn_item.updated" && event.turnItem.type === "assistant_message") {
       batch = event.turnItem.runId === null ? undefined : batches.get(event.turnItem.runId);
+      if (batch?.publishedTexts.get(event.turnItem.messageId) === event.turnItem.text) return;
       key = `item:${event.turnItem.id}`;
     } else if (event.type === "node.updated" && event.node.kind === "assistant_message") {
       batch = event.node.runId === null ? undefined : batches.get(event.node.runId);
+      if (batch?.publishedNodes.has(event.node.id)) {
+        yield* Queue.offer(output, event);
+        return;
+      }
       key = `node:${event.node.id}`;
     } else if (event.type === "turn.terminal") {
       batch = [...batches.values()].find(
@@ -244,7 +414,7 @@ export const wrap = Effect.fn("AssistantResponseGate.wrap")(function* (
         return;
       }
     } else if (event.type === "message.updated" && event.message.role === "user") {
-      yield* invalidate(event.message.threadId);
+      yield* invalidate(event.message.threadId, event.message.id);
     } else if (event.type === "prompt_suggestion.updated") {
       return;
     }
@@ -257,7 +427,12 @@ export const wrap = Effect.fn("AssistantResponseGate.wrap")(function* (
       if (batch.characters > MAX_BUFFER_CHARACTERS || batch.events.size > 4096) {
         batch.overflow = true;
         batch.events.clear();
-      } else batch.events.set(key, event);
+      } else {
+        batch.events.set(key, event);
+        if (event.type === "message.updated") yield* startProgress(batch, event.message.id);
+        else if (event.type === "turn_item.updated" && event.turnItem.type === "assistant_message")
+          yield* startProgress(batch, event.turnItem.messageId);
+      }
       return;
     }
     yield* Queue.offer(output, event);
@@ -291,6 +466,13 @@ export const wrap = Effect.fn("AssistantResponseGate.wrap")(function* (
     batches.set(input.runId, {
       turn: input,
       events: new Map(),
+      progressFibers: new Map(),
+      progressChecked: new Map(),
+      publishedNodes: new Set(),
+      publishedTexts: new Map(),
+      inputMessages: new Set([input.message.messageId]),
+      reviewPermit: yield* Semaphore.make(1),
+      revision: 0,
       reviewing: false,
       invalidated: false,
       overflow: false,
@@ -330,7 +512,10 @@ export const wrap = Effect.fn("AssistantResponseGate.wrap")(function* (
           compactThread: (input: Turn) =>
             prepareTurn(input).pipe(Effect.flatMap(runtime.compactThread!)),
         }),
-    steerTurn: (input) => invalidate(input.threadId).pipe(Effect.andThen(runtime.steerTurn(input))),
+    steerTurn: (input) =>
+      invalidate(input.threadId, input.message.messageId).pipe(
+        Effect.andThen(runtime.steerTurn(input)),
+      ),
     interruptTurn: (input) =>
       Effect.forEach(
         [...batches.values()].filter(

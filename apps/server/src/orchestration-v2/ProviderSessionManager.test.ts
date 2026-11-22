@@ -1147,7 +1147,7 @@ it.effect("ProviderSessionManagerV2 opens independent sessions concurrently", ()
   }),
 );
 
-it.effect.each(["approved", "failure", "missing", "steered", "superseded"] as const)(
+it.effect.each(["approved", "failure", "missing", "steered", "superseded", "progress"] as const)(
   "ProviderSessionManagerV2 holds both assistant representations without blocking another thread (%s)",
   (outcome) =>
     Effect.gen(function* () {
@@ -1197,15 +1197,18 @@ it.effect.each(["approved", "failure", "missing", "steered", "superseded"] as co
         const events = yield* runtime.subscribeEvents!;
         const unrelatedReached = yield* Deferred.make<void>();
         const terminalReached = yield* Deferred.make<void>();
+        const progressPublished = yield* Deferred.make<void>();
         yield* events.events.pipe(
           Stream.runForEach((event) =>
             Ref.update(seen, (items) => [...items, event]).pipe(
               Effect.andThen(
-                event.type === "steer.updated"
-                  ? Deferred.succeed(unrelatedReached, undefined)
-                  : event.type === "turn.terminal"
-                    ? Deferred.succeed(terminalReached, undefined)
-                    : Effect.void,
+                event.type === "message.updated"
+                  ? Deferred.succeed(progressPublished, undefined)
+                  : event.type === "steer.updated"
+                    ? Deferred.succeed(unrelatedReached, undefined)
+                    : event.type === "turn.terminal"
+                      ? Deferred.succeed(terminalReached, undefined)
+                      : Effect.void,
               ),
             ),
           ),
@@ -1231,6 +1234,16 @@ it.effect.each(["approved", "failure", "missing", "steered", "superseded"] as co
           },
         });
         const queue = (yield* Ref.get(state)).eventQueues.get(String(providerSessionId))!;
+        const terminal = {
+          type: "turn.terminal",
+          driver: CODEX_DRIVER,
+          providerThreadId: providerThread.id,
+          providerTurnId,
+          runOrdinal: 1,
+          status: "completed",
+          failure: null,
+          threadDisposition: "reusable",
+        } as const;
         yield* Queue.offerAll(queue, [
           {
             type: "message.updated",
@@ -1274,16 +1287,7 @@ it.effect.each(["approved", "failure", "missing", "steered", "superseded"] as co
               streaming: false,
             },
           },
-          {
-            type: "turn.terminal",
-            driver: CODEX_DRIVER,
-            providerThreadId: providerThread.id,
-            providerTurnId,
-            runOrdinal: 1,
-            status: "completed",
-            failure: null,
-            threadDisposition: "reusable",
-          },
+          ...(outcome === "progress" ? [] : [terminal]),
           {
             type: "steer.updated",
             driver: CODEX_DRIVER,
@@ -1298,6 +1302,7 @@ it.effect.each(["approved", "failure", "missing", "steered", "superseded"] as co
           (yield* Ref.get(seen)).map((event) => event.type),
           ["steer.updated"],
         );
+        if (outcome === "progress") assert.isTrue(yield* Deferred.isDone(reviewStarted));
         yield* Deferred.await(reviewStarted);
         if (outcome === "steered") {
           yield* runtime.steerTurn({
@@ -1315,58 +1320,65 @@ it.effect.each(["approved", "failure", "missing", "steered", "superseded"] as co
           });
         }
         yield* Deferred.succeed(releaseReview, undefined);
+        if (outcome === "progress") {
+          yield* Deferred.await(progressPublished);
+          assert.isFalse(yield* Deferred.isDone(terminalReached));
+          yield* Queue.offer(queue, terminal);
+        }
         yield* Deferred.await(terminalReached);
         const published = yield* Ref.get(seen);
-        if (outcome === "approved") {
+        if (outcome === "approved" || outcome === "progress") {
           assert.deepEqual(
             published.map((event) => event.type),
             ["steer.updated", "message.updated", "turn_item.updated", "turn.terminal"],
           );
           assert.equal(
             published[1]?.type === "message.updated" && published[1].message.text,
-            "approved correction",
+            outcome === "progress" ? "unreviewed draft" : "approved correction",
           );
           assert.equal(
             published[2]?.type === "turn_item.updated" &&
               published[2].turnItem.type === "assistant_message" &&
               published[2].turnItem.text,
-            "approved correction",
+            outcome === "progress" ? "unreviewed draft" : "approved correction",
           );
-          const approved = published[1];
-          assert.equal(approved?.type, "message.updated");
-          if (approved?.type === "message.updated") {
-            yield* eventSink.write({
-              events: [
-                {
-                  id: yield* ids.allocate.event({ threadId }),
-                  type: "message.updated",
-                  threadId,
-                  runId,
-                  occurredAt: now,
-                  payload: approved.message,
-                },
-              ],
+          if (outcome === "approved") {
+            const approved = published[1];
+            assert.equal(approved?.type, "message.updated");
+            if (approved?.type === "message.updated") {
+              yield* eventSink.write({
+                events: [
+                  {
+                    id: yield* ids.allocate.event({ threadId }),
+                    type: "message.updated",
+                    threadId,
+                    runId,
+                    occurredAt: now,
+                    payload: approved.message,
+                  },
+                ],
+              });
+            }
+            yield* manager.close(providerSessionId);
+            const resumed = yield* manager.open({
+              threadId,
+              providerSessionId,
+              modelSelection,
+              runtimePolicy,
             });
+            const nextRunId = ids.derive.run({ threadId, ordinal: 2 });
+            yield* resumed.startTurn({
+              ...(yield* Ref.get(nativeInputs))[0]!,
+              runId: nextRunId,
+              runOrdinal: 2,
+              providerTurnOrdinal: 2,
+            });
+            const history = (yield* Ref.get(nativeInputs))
+              .at(-1)
+              ?.appContext?.find((entry) => entry.key === "conversation-review:published-history");
+            assert.include(history?.text, "approved correction");
+            assert.notInclude(history?.text, "unreviewed draft");
           }
-          yield* manager.close(providerSessionId);
-          const resumed = yield* manager.open({
-            threadId,
-            providerSessionId,
-            modelSelection,
-            runtimePolicy,
-          });
-          const nextRunId = ids.derive.run({ threadId, ordinal: 2 });
-          yield* resumed.startTurn({
-            ...(yield* Ref.get(nativeInputs))[0]!,
-            runId: nextRunId,
-            runOrdinal: 2,
-            providerTurnOrdinal: 2,
-          });
-          const history = (yield* Ref.get(nativeInputs))
-            .at(-1)
-            ?.appContext?.find((entry) => entry.key === "conversation-review:published-history");
-          assert.include(history?.text, "approved correction");
-          assert.notInclude(history?.text, "unreviewed draft");
         } else {
           assert.deepEqual(
             published.map((event) => event.type),
@@ -1396,7 +1408,7 @@ it.effect.each(["approved", "failure", "missing", "steered", "superseded"] as co
                 ? []
                 : input.messages.map((message) => ({
                     id: message.id,
-                    text: "approved correction",
+                    text: outcome === "progress" ? message.text : "approved correction",
                   }));
             }),
           }),
