@@ -115,6 +115,25 @@ export interface TranscriptionPostProcessingResult {
 }
 
 export interface ProviderTextGeneration {
+  readonly generateConversationReview?: (input: {
+    readonly cwd: string;
+    readonly packet: string;
+    readonly packetHash: string;
+    readonly mode: "review" | "revise";
+    readonly modelSelection: ModelSelection;
+  }) => Effect.Effect<
+    {
+      readonly packetHash: string;
+      readonly verdict: "approve" | "revise" | "block";
+      readonly messages: ReadonlyArray<{ readonly id: string; readonly text: string }>;
+      readonly findings: ReadonlyArray<{
+        readonly sourceId: string;
+        readonly quote: string;
+        readonly problem: string;
+      }>;
+    },
+    TextGenerationError
+  >;
   readonly generateTranscriptionPostProcessing: (
     input: TranscriptionPostProcessingInput,
   ) => Effect.Effect<TranscriptionPostProcessingResult, TextGenerationError>;

@@ -56,6 +56,8 @@ import * as ServerSettings from "../serverSettings.ts";
 import * as McpSessionRegistry from "../mcp/McpSessionRegistry.ts";
 import * as EventSink from "./EventSink.ts";
 import * as CommandOutputHub from "./CommandOutputHub.ts";
+import * as AssistantResponseGate from "./AssistantResponseGate.ts";
+import * as ConversationResponseReview from "./ConversationResponseReview.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderEventIngestor from "./ProviderEventIngestor.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
@@ -342,6 +344,7 @@ export interface ProviderSessionManagerV2LayerOptions {
   readonly idleTimeoutMs?: number;
   readonly maxIdlePinMs?: number;
   readonly configureMcp?: boolean;
+  readonly reviewAssistantResponse?: AssistantResponseGate.Review;
 }
 
 function releaseStatusFor(
@@ -450,6 +453,11 @@ export const layerWithOptions = (
       >(new Map());
       const idAllocator = yield* IdAllocator.IdAllocatorV2;
       const providerEventIngestor = yield* ProviderEventIngestor.ProviderEventIngestorV2;
+      const responseReview = yield* Effect.serviceOption(
+        ConversationResponseReview.ConversationResponseReview,
+      );
+      const reviewAssistantResponse =
+        options.reviewAssistantResponse ?? Option.getOrUndefined(responseReview)?.review;
       const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
       const agentScope = yield* AgentScope;
       const installationGate = yield* ProviderInstallationGate.ProviderInstallationGate;
@@ -3061,7 +3069,7 @@ export const layerWithOptions = (
               const sessionClosed = yield* Deferred.make<void>();
               yield* Scope.addFinalizer(sessionScope, Deferred.done(sessionClosed, Exit.void));
               yield* agentScope.clear(input.threadId);
-              const runtime = yield* installationGate
+              const nativeRuntime = yield* installationGate
                 .execute(
                   input.modelSelection.instanceId,
                   adapter.openSession({
@@ -3115,6 +3123,46 @@ export const layerWithOptions = (
                     attributes: { provider: adapter.driver, operation: "open" },
                   }),
                 );
+              const runtime =
+                reviewAssistantResponse === undefined
+                  ? nativeRuntime
+                  : yield* AssistantResponseGate.wrap(
+                      nativeRuntime,
+                      reviewAssistantResponse,
+                      (threadId) =>
+                        projectionStore.getThreadProjection(threadId).pipe(
+                          Effect.map((projection) => {
+                            const messages = projection.messages.filter(
+                              (message) =>
+                                message.role === "assistant" &&
+                                message.responseReview !== undefined &&
+                                message.responseReview.originalTextHash !==
+                                  message.responseReview.publishedTextHash,
+                            );
+                            const withheldTurns = projection.turnItems
+                              .filter(
+                                (item) =>
+                                  item.type === "error" &&
+                                  item.failure.code === "response_review_blocked",
+                              )
+                              .map((item) => item.runId);
+                            return messages.length === 0 && withheldTurns.length === 0
+                              ? ""
+                              : JSON.stringify({
+                                  note: "These are the assistant replies published to the user after review. Use these when they differ from earlier native drafts; the user's original messages are unchanged.",
+                                  messages: messages.map((message) => ({
+                                    id: message.id,
+                                    text: message.text,
+                                  })),
+                                  withheldTurns,
+                                });
+                          }),
+                          Effect.mapError(
+                            (cause) =>
+                              new AssistantResponseGate.AssistantResponseReviewError({ cause }),
+                          ),
+                        ),
+                    ).pipe(Effect.provideService(Scope.Scope, sessionScope));
               const eventSubscribers = yield* Ref.make<
                 ReadonlyMap<number, Queue.Queue<ProviderSessionEventSignal, Cause.Done>>
               >(new Map());

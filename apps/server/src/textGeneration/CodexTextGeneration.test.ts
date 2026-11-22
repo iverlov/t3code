@@ -247,6 +247,40 @@ function withFakeCodexEnv<A, E, R>(
 }
 
 it.layer(layerCodexTextGenerationTest)("CodexTextGeneration", (it) => {
+  it.effect.each(["approved", "mcp-failed", "model-unavailable"] as const)(
+    "conversation reviewer fails closed (%s)",
+    (outcome) =>
+      withFakeCodexEnv(
+        {
+          output: JSON.stringify({
+            packetHash: "fixture-hash",
+            verdict: "approve",
+            messages: [],
+            findings: [],
+          }),
+          models:
+            outcome === "model-unavailable"
+              ? ["different-model"]
+              : [DEFAULT_TEST_MODEL_SELECTION.model],
+          mcpServers: outcome === "mcp-failed" ? 2 : [{ name: "t3-code", enabled: true }],
+          requireMcpServersOff: ["t3-code"],
+          requireArg:
+            '--config features.shell_tool=false --config features.unified_exec=false --config web_search="disabled"',
+        },
+        (generator) =>
+          Effect.gen(function* () {
+            const result = yield* generator.generateConversationReview!({
+              cwd: process.cwd(),
+              packet: "synthetic fixture",
+              packetHash: "fixture-hash",
+              mode: "review",
+              modelSelection: DEFAULT_TEST_MODEL_SELECTION,
+            }).pipe(Effect.exit);
+            expect(Exit.isSuccess(result)).toBe(outcome === "approved");
+            if (Exit.isSuccess(result)) expect(result.value.verdict).toBe("approve");
+          }),
+      ),
+  );
   it.effect.each(["exec", "mcp list"] as const)(
     "kills a stalled %s CLI when its request is interrupted",
     (command) =>

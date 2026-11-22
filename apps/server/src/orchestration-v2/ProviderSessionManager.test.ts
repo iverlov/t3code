@@ -60,6 +60,7 @@ import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
+import * as AssistantResponseGate from "./AssistantResponseGate.ts";
 import * as CommandOutputHub from "./CommandOutputHub.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import {
@@ -485,6 +486,9 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
     readonly backgroundTasksEndWithProcess?: boolean;
     readonly hangSessionScopeClose?: boolean;
     readonly startTurn?: Effect.Effect<void, ProviderAdapter.ProviderAdapterProtocolError>;
+    readonly onStartTurn?: (
+      input: ProviderAdapter.ProviderAdapterV2TurnInput,
+    ) => Effect.Effect<void>;
     readonly interruptTurn?: Effect.Effect<void>;
     readonly beforeUnload?: Effect.Effect<void>;
     readonly unloads?: Queue.Queue<string>;
@@ -607,7 +611,10 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
               ...current,
               resumeCount: current.resumeCount + 1,
             })).pipe(Effect.as(threadInput.providerThread)),
-          startTurn: () => options.startTurn ?? Effect.void,
+          startTurn: (input) =>
+            (options.onStartTurn?.(input) ?? Effect.void).pipe(
+              Effect.andThen(options.startTurn ?? Effect.void),
+            ),
           steerTurn: () => Effect.void,
           interruptTurn: () =>
             Ref.update(state, (current) => ({
@@ -673,6 +680,7 @@ function layerTest(input: {
   readonly backgroundTasksEndWithProcess?: boolean;
   readonly hangSessionScopeClose?: boolean;
   readonly startTurn?: Effect.Effect<void, ProviderAdapter.ProviderAdapterProtocolError>;
+  readonly onStartTurn?: (input: ProviderAdapter.ProviderAdapterV2TurnInput) => Effect.Effect<void>;
   readonly interruptTurn?: Effect.Effect<void>;
   readonly beforeUnload?: Effect.Effect<void>;
   readonly unloads?: Queue.Queue<string>;
@@ -684,6 +692,7 @@ function layerTest(input: {
   readonly serverSettingsLayer?: ReturnType<typeof ServerSettings.layerTest>;
   readonly projectServiceLayer?: Layer.Layer<ProjectService.ProjectService>;
   readonly installationGateLayer?: Layer.Layer<ProviderInstallationGate.ProviderInstallationGate>;
+  readonly reviewAssistantResponse?: ProviderSessionManager.ProviderSessionManagerV2LayerOptions["reviewAssistantResponse"];
 }) {
   const layerConfiguredEventSink =
     input.flakyReleaseWrites !== undefined
@@ -725,6 +734,7 @@ function layerTest(input: {
         ? {}
         : { hangSessionScopeClose: input.hangSessionScopeClose }),
       ...(input.startTurn === undefined ? {} : { startTurn: input.startTurn }),
+      ...(input.onStartTurn === undefined ? {} : { onStartTurn: input.onStartTurn }),
       ...(input.interruptTurn === undefined ? {} : { interruptTurn: input.interruptTurn }),
       ...(input.beforeUnload === undefined ? {} : { beforeUnload: input.beforeUnload }),
       ...(input.unloads === undefined ? {} : { unloads: input.unloads }),
@@ -766,6 +776,9 @@ function layerTest(input: {
     McpProviderSessions.layer,
     ProviderSessionManager.layerWithOptions({
       idleTimeoutMs: input.idleTimeoutMs,
+      ...(input.reviewAssistantResponse === undefined
+        ? {}
+        : { reviewAssistantResponse: input.reviewAssistantResponse }),
       ...(input.maxIdlePinMs === undefined ? {} : { maxIdlePinMs: input.maxIdlePinMs }),
     }).pipe(
       Layer.provide(
@@ -1132,6 +1145,264 @@ it.effect("ProviderSessionManagerV2 opens independent sessions concurrently", ()
       ),
     );
   }),
+);
+
+it.effect.each(["approved", "failure", "missing", "steered", "superseded"] as const)(
+  "ProviderSessionManagerV2 holds both assistant representations without blocking another thread (%s)",
+  (outcome) =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const releaseReview = yield* Deferred.make<void>();
+      const reviewStarted = yield* Deferred.make<void>();
+      const nativeInputs = yield* Ref.make<
+        ReadonlyArray<ProviderAdapter.ProviderAdapterV2TurnInput>
+      >([]);
+      const seen = yield* Ref.make<ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event>>([]);
+      yield* Effect.gen(function* () {
+        const eventSink = yield* EventSink.EventSinkV2;
+        const ids = yield* IdAllocator.IdAllocatorV2;
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const store = yield* ProjectionStore.ProjectionStoreV2;
+        const now = yield* DateTime.now;
+        const threadId = ThreadId.make("thread-review-author");
+        const otherThreadId = ThreadId.make("thread-review-unrelated");
+        const providerSessionId = ids.derive.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+        });
+        yield* eventSink.write({
+          events: [
+            yield* makeThreadCreatedEvent({ idAllocator: ids, threadId, now }),
+            yield* makeThreadCreatedEvent({ idAllocator: ids, threadId: otherThreadId, now }),
+          ],
+        });
+        const providerThread = makeProviderThread({
+          idAllocator: ids,
+          threadId,
+          providerSessionId,
+          now,
+        });
+        const runId = ids.derive.run({ threadId, ordinal: 1 });
+        const nodeId = ids.derive.rootNode({ runId });
+        const providerTurnId = ids.derive.providerTurn({
+          driver: CODEX_DRIVER,
+          nativeTurnId: "review-turn",
+        });
+        const messageId = yield* ids.allocate.message({ threadId, ordinal: 2 });
+        const runtime = yield* manager.open({
+          threadId,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy,
+        });
+        const events = yield* runtime.subscribeEvents!;
+        const unrelatedReached = yield* Deferred.make<void>();
+        const terminalReached = yield* Deferred.make<void>();
+        yield* events.events.pipe(
+          Stream.runForEach((event) =>
+            Ref.update(seen, (items) => [...items, event]).pipe(
+              Effect.andThen(
+                event.type === "steer.updated"
+                  ? Deferred.succeed(unrelatedReached, undefined)
+                  : event.type === "turn.terminal"
+                    ? Deferred.succeed(terminalReached, undefined)
+                    : Effect.void,
+              ),
+            ),
+          ),
+          Effect.forkScoped,
+        );
+        yield* runtime.startTurn({
+          appThread: (yield* store.getThreadProjection(threadId)).thread,
+          threadId,
+          runId,
+          runOrdinal: 1,
+          providerTurnOrdinal: 1,
+          attemptId: ids.derive.runAttempt({ runId, attemptOrdinal: 1 }),
+          rootNodeId: nodeId,
+          providerThread,
+          modelSelection,
+          runtimePolicy,
+          message: {
+            messageId: yield* ids.allocate.message({ threadId, ordinal: 1 }),
+            text: "Use the source",
+            attachments: [],
+            createdBy: "user",
+            creationSource: "web",
+          },
+        });
+        const queue = (yield* Ref.get(state)).eventQueues.get(String(providerSessionId))!;
+        yield* Queue.offerAll(queue, [
+          {
+            type: "message.updated",
+            driver: CODEX_DRIVER,
+            message: {
+              id: messageId,
+              threadId,
+              runId,
+              nodeId,
+              role: "assistant",
+              text: "unreviewed draft",
+              attachments: [],
+              streaming: false,
+              createdBy: "agent",
+              creationSource: "provider",
+              createdAt: now,
+              updatedAt: now,
+            },
+          },
+          {
+            type: "turn_item.updated",
+            driver: CODEX_DRIVER,
+            turnItem: {
+              type: "assistant_message",
+              id: TurnItemId.make("review-answer-item"),
+              threadId,
+              runId,
+              nodeId,
+              providerThreadId: providerThread.id,
+              providerTurnId,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal: 1,
+              status: "completed",
+              title: "Assistant",
+              startedAt: now,
+              completedAt: now,
+              updatedAt: now,
+              messageId,
+              text: "unreviewed draft",
+              streaming: false,
+            },
+          },
+          {
+            type: "turn.terminal",
+            driver: CODEX_DRIVER,
+            providerThreadId: providerThread.id,
+            providerTurnId,
+            runOrdinal: 1,
+            status: "completed",
+            failure: null,
+            threadDisposition: "reusable",
+          },
+          {
+            type: "steer.updated",
+            driver: CODEX_DRIVER,
+            threadId: otherThreadId,
+            runId: ids.derive.run({ threadId: otherThreadId, ordinal: 1 }),
+            messageId,
+            status: "completed",
+          },
+        ]);
+        yield* Deferred.await(unrelatedReached);
+        assert.deepEqual(
+          (yield* Ref.get(seen)).map((event) => event.type),
+          ["steer.updated"],
+        );
+        yield* Deferred.await(reviewStarted);
+        if (outcome === "steered") {
+          yield* runtime.steerTurn({
+            threadId,
+            runId,
+            providerThread,
+            providerTurnId,
+            message: {
+              messageId: yield* ids.allocate.message({ threadId, ordinal: 3 }),
+              text: "New direction",
+              attachments: [],
+              createdBy: "user",
+              creationSource: "web",
+            },
+          });
+        }
+        yield* Deferred.succeed(releaseReview, undefined);
+        yield* Deferred.await(terminalReached);
+        const published = yield* Ref.get(seen);
+        if (outcome === "approved") {
+          assert.deepEqual(
+            published.map((event) => event.type),
+            ["steer.updated", "message.updated", "turn_item.updated", "turn.terminal"],
+          );
+          assert.equal(
+            published[1]?.type === "message.updated" && published[1].message.text,
+            "approved correction",
+          );
+          assert.equal(
+            published[2]?.type === "turn_item.updated" &&
+              published[2].turnItem.type === "assistant_message" &&
+              published[2].turnItem.text,
+            "approved correction",
+          );
+          const approved = published[1];
+          assert.equal(approved?.type, "message.updated");
+          if (approved?.type === "message.updated") {
+            yield* eventSink.write({
+              events: [
+                {
+                  id: yield* ids.allocate.event({ threadId }),
+                  type: "message.updated",
+                  threadId,
+                  runId,
+                  occurredAt: now,
+                  payload: approved.message,
+                },
+              ],
+            });
+          }
+          yield* manager.close(providerSessionId);
+          const resumed = yield* manager.open({
+            threadId,
+            providerSessionId,
+            modelSelection,
+            runtimePolicy,
+          });
+          const nextRunId = ids.derive.run({ threadId, ordinal: 2 });
+          yield* resumed.startTurn({
+            ...(yield* Ref.get(nativeInputs))[0]!,
+            runId: nextRunId,
+            runOrdinal: 2,
+            providerTurnOrdinal: 2,
+          });
+          const history = (yield* Ref.get(nativeInputs))
+            .at(-1)
+            ?.appContext?.find((entry) => entry.key === "conversation-review:published-history");
+          assert.include(history?.text, "approved correction");
+          assert.notInclude(history?.text, "unreviewed draft");
+        } else {
+          assert.deepEqual(
+            published.map((event) => event.type),
+            ["steer.updated", "turn.terminal"],
+          );
+          assert.equal(
+            published[1]?.type === "turn.terminal" && published[1].status,
+            outcome === "steered" || outcome === "superseded" ? "cancelled" : "failed",
+          );
+        }
+      }).pipe(
+        Effect.provide(
+          layerTest({
+            state,
+            idleTimeoutMs: 60_000,
+            onStartTurn: (input) => Ref.update(nativeInputs, (inputs) => [...inputs, input]),
+            reviewAssistantResponse: Effect.fn("fixture.review")(function* (
+              input: AssistantResponseGate.ReviewInput,
+            ) {
+              yield* Deferred.succeed(reviewStarted, undefined);
+              yield* Deferred.await(releaseReview);
+              if (outcome === "superseded")
+                return yield* new AssistantResponseGate.AssistantResponseReviewSuperseded();
+              if (outcome === "failure")
+                return yield* new AssistantResponseGate.AssistantResponseReviewError();
+              return outcome === "missing"
+                ? []
+                : input.messages.map((message) => ({
+                    id: message.id,
+                    text: "approved correction",
+                  }));
+            }),
+          }),
+        ),
+      );
+    }),
 );
 
 it.effect("ProviderSessionManagerV2 closes every live session for a provider instance", () =>

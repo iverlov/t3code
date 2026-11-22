@@ -175,6 +175,7 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
       readonly cwd: string;
       readonly env: NodeJS.ProcessEnv;
       readonly launchArgs: ReadonlyArray<string>;
+      readonly failClosed?: boolean;
     }) {
       const spawnCommand = yield* resolveSpawnCommand(
         input.binary,
@@ -198,6 +199,11 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
         { concurrency: "unbounded" },
       );
       if (exitCode !== 0) {
+        if (input.failClosed)
+          return yield* new TextGenerationError({
+            operation: "generateConversationReview",
+            detail: "Could not disable reviewer MCP servers.",
+          });
         yield* Effect.logWarning("codex mcp list failed; text generation keeps its MCP servers", {
           reason: "exit",
           exitCode,
@@ -214,17 +220,42 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
       return servers.filter((server) => server.enabled).map((server) => server.name);
     },
     Effect.scoped,
-    Effect.timeoutOption(CODEX_MCP_LIST_TIMEOUT_MS),
-    Effect.flatMap(
-      Option.match({
-        onNone: () =>
-          Effect.logWarning("codex mcp list failed; text generation keeps its MCP servers", {
-            reason: "timeout",
-          }).pipe(Effect.as<ReadonlyArray<string>>([])),
-        onSome: (names) => Effect.succeed(names),
-      }),
-    ),
-    Effect.orElseSucceed((): ReadonlyArray<string> => []),
+    (effect, input) =>
+      effect.pipe(
+        Effect.timeoutOption(CODEX_MCP_LIST_TIMEOUT_MS),
+        Effect.flatMap(
+          Option.match({
+            onNone: () =>
+              input.failClosed
+                ? Effect.fail(
+                    new TextGenerationError({
+                      operation: "generateConversationReview",
+                      detail: "Could not disable reviewer MCP servers.",
+                    }),
+                  )
+                : Effect.logWarning(
+                    "codex mcp list failed; text generation keeps its MCP servers",
+                    {
+                      reason: "timeout",
+                    },
+                  ).pipe(Effect.as<ReadonlyArray<string>>([])),
+            onSome: (names) => Effect.succeed(names),
+          }),
+        ),
+      ),
+    (effect, input) =>
+      input.failClosed
+        ? effect.pipe(
+            Effect.mapError(
+              (cause) =>
+                new TextGenerationError({
+                  operation: "generateConversationReview",
+                  detail: "Could not disable reviewer MCP servers.",
+                  cause,
+                }),
+            ),
+          )
+        : effect.pipe(Effect.orElseSucceed((): ReadonlyArray<string> => [])),
   );
 
   const runCodexJson = Effect.fn("runCodexJson")(function* <S extends Schema.Top>({
@@ -262,6 +293,17 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
       const effectiveEnvironment = resolved?.environment ?? resolvedEnvironment;
       const models = yield* getModels;
       const requestedModel = modelSelection.model;
+      if (
+        operation === "generateConversationReview" &&
+        !models.some((candidate) => candidate.slug === requestedModel) &&
+        !readCustomModelEntries(effectiveConfig.customModels).some(
+          (candidate) => candidate.slug === requestedModel,
+        )
+      )
+        return yield* new TextGenerationError({
+          operation,
+          detail: "The configured conversation reviewer model is unavailable.",
+        });
       const listed = models.filter((candidate) => !candidate.isCustom);
       // An unlisted slug is one this account can't run, e.g. gpt-6-luna on a ChatGPT login.
       const requestedFamily = codexModelFamily(requestedModel);
@@ -273,11 +315,13 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
         )?.slug ??
         listed.find((candidate) => codexModelFamily(candidate.slug) === requestedFamily)?.slug;
       const model =
-        matchedModel ??
-        listed.find((candidate) => candidate.isDefault)?.slug ??
-        listed.find((candidate) => !candidate.isLegacy)?.slug ??
-        listed[0]?.slug ??
-        requestedModel;
+        operation === "generateConversationReview"
+          ? requestedModel
+          : (matchedModel ??
+            listed.find((candidate) => candidate.isDefault)?.slug ??
+            listed.find((candidate) => !candidate.isLegacy)?.slug ??
+            listed[0]?.slug ??
+            requestedModel);
       // The selection's options were chosen for the requested model and may not fit a fallback.
       const fellBack = matchedModel === undefined && model !== requestedModel;
       const launchArgs = resolveCodexLaunchArgs(effectiveConfig.launchArgs, effectiveEnvironment);
@@ -305,6 +349,7 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
         cwd,
         env,
         launchArgs: codexMcpListLaunchArgs(launchArgs),
+        ...(operation === "generateConversationReview" ? { failClosed: true } : {}),
       });
       const mcpServersOff = codexMcpServersOff(enabledMcpServers);
       const execLaunchArgs = codexExecLaunchArgs(launchArgs);
@@ -335,6 +380,16 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
           "features.codex_hooks=false",
           "--config",
           "features.hooks=false",
+          ...(operation === "generateConversationReview"
+            ? [
+                "--config",
+                "features.shell_tool=false",
+                "--config",
+                "features.unified_exec=false",
+                "--config",
+                'web_search="disabled"',
+              ]
+            : []),
           ...(serviceTier ? ["--config", `service_tier="${serviceTier}"`] : []),
           "--output-schema",
           schemaPath,
@@ -435,5 +490,8 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
     }).pipe(Effect.ensuring(cleanup));
   });
 
-  return TextGenerationOperations.fromRunner("CodexTextGeneration", runCodexJson);
+  return {
+    ...TextGenerationOperations.fromRunner("CodexTextGeneration", runCodexJson),
+    generateConversationReview: TextGenerationOperations.conversationReviewer(runCodexJson),
+  };
 });

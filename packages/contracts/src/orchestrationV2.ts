@@ -1449,6 +1449,12 @@ export const OrchestrationV2ConversationMessage = Schema.Struct({
   nodeId: Schema.NullOr(NodeId),
   role: Schema.Literals(["user", "assistant", "system"]),
   text: Schema.String,
+  responseReview: Schema.optional(
+    Schema.Struct({
+      originalTextHash: Schema.String,
+      publishedTextHash: Schema.String,
+    }),
+  ),
   context: Schema.optional(OrchestrationMessageContext),
   attachments: Schema.Array(ChatAttachment),
   streaming: Schema.Boolean,
